@@ -96,43 +96,67 @@ public:
                     std::abs(std::accumulate(chunk_weights.begin(), chunk_weights.end(), 0.0) - 1.0) < 1e-4 &&
                     std::all_of(chunk_weights.begin(), chunk_weights.end(), [](float value) { return value >= 0; }),
                 "invalid learned PHOTON chunk normalization");
+        log_chunk_weights.resize(chunk_weights.size());
+        for (size_t i = 0; i < chunk_weights.size(); ++i) {
+            log_chunk_weights[i] = std::log(std::max(chunk_weights[i], 1.0e-20f));
+        }
+        inv_salience_scale = 1.0f / (scale * std::sqrt(static_cast<float>(width)));
+        const auto any_nz = [](const std::vector<float> & v) {
+            return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
+        };
+        learned_converter = any_nz(chunk_down) || any_nz(chunk_up) ||
+                            any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
     }
 
     std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
         require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
         const int pad = chunk - count;
         const int group_size = chunk / groups;
-        std::vector<float> pooled(groups * width, 0.0f);
-        std::vector<std::vector<float>> rows;
-        std::vector<float> logits;
-        rows.reserve(count);
-        logits.reserve(count);
+        const float inv_group = 1.0f / static_cast<float>(group_size);
+        std::vector<float> pooled(static_cast<size_t>(groups) * width, 0.0f);
+        std::vector<float> flat_rows(static_cast<size_t>(count) * width);
+        std::vector<float> logits(count);
+        const bool has_salience = !salience.empty();
+        float maximum = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < count; ++i) {
             // block_predictions() trains the chunker on Inkling2LoopNormedEmbedding outputs.
-            rows.push_back(weights.normalized_embedding(tokens[i]));
-            const auto & row = rows.back();
-            float * group = pooled.data() + ((pad + i) / group_size) * width;
-            for (int j = 0; j < width; ++j) {
-                group[j] += row[j] / group_size;
+            float * __restrict__ dst = flat_rows.data() + static_cast<size_t>(i) * width;
+            weights.normalized_embedding_into(tokens[i], dst);
+            float * __restrict__ group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
+            float dot = 0.0f;
+            if (has_salience) {
+                const float * __restrict__ sal = salience.data();
+                for (int j = 0; j < width; ++j) {
+                    const float v = dst[j];
+                    group[j] += v;
+                    dot += sal[j] * v;
+                }
+            } else {
+                for (int j = 0; j < width; ++j) {
+                    group[j] += dst[j];
+                }
             }
-            const float score = salience.empty() ? 0.0f :
-                std::inner_product(salience.begin(), salience.end(), row.begin(), 0.0f) /
-                    (scale * std::sqrt(static_cast<float>(width)));
-            logits.push_back(std::log(std::max(chunk_weights[pad + i], 1.0e-20f)) + score);
+            const float l = log_chunk_weights[pad + i] + (has_salience ? dot * inv_salience_scale : 0.0f);
+            logits[i] = l;
+            if (l > maximum) maximum = l;
         }
-        const float maximum = *std::max_element(logits.begin(), logits.end());
+        for (float & v : pooled) {
+            v *= inv_group;
+        }
         std::vector<float> mean(width, 0.0f);
         float sum = 0.0f;
         for (int i = 0; i < count; ++i) {
             const float weight = std::exp(logits[i] - maximum);
             sum += weight;
+            const float * __restrict__ row = flat_rows.data() + static_cast<size_t>(i) * width;
             for (int j = 0; j < width; ++j) {
-                mean[j] += rows[i][j] * weight;
+                mean[j] += row[j] * weight;
             }
         }
         const auto delta = multiply(chunk_up, multiply(chunk_down, pooled));
+        const float inv_sum = 1.0f / sum;
         for (int i = 0; i < width; ++i) {
-            mean[i] = mean[i] / sum + delta[i];
+            mean[i] = mean[i] * inv_sum + delta[i];
         }
         return normalize(std::move(mean), scale);
     }
@@ -151,11 +175,7 @@ public:
     }
 
     bool has_learned_converter() const {
-        const auto any_nz = [](const std::vector<float> & v) {
-            return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
-        };
-        return any_nz(chunk_down) || any_nz(chunk_up) ||
-               any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
+        return learned_converter;
     }
 
     bool has_mtp() const {
@@ -205,9 +225,25 @@ private:
     }
 
     static std::vector<float> multiply(const std::vector<float> & matrix, const std::vector<float> & input) {
-        std::vector<float> output(matrix.size() / input.size());
-        for (size_t i = 0; i < output.size(); ++i) {
-            output[i] = std::inner_product(input.begin(), input.end(), matrix.begin() + i * input.size(), 0.0f);
+        const size_t cols = input.size();
+        const size_t rows = matrix.size() / cols;
+        std::vector<float> output(rows);
+        const float * __restrict__ x = input.data();
+        for (size_t i = 0; i < rows; ++i) {
+            const float * __restrict__ row = matrix.data() + i * cols;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            size_t c = 0;
+            for (; c + 3 < cols; c += 4) {
+                acc0 += row[c] * x[c];
+                acc1 += row[c + 1] * x[c + 1];
+                acc2 += row[c + 2] * x[c + 2];
+                acc3 += row[c + 3] * x[c + 3];
+            }
+            float sum = (acc0 + acc1) + (acc2 + acc3);
+            for (; c < cols; ++c) {
+                sum += row[c] * x[c];
+            }
+            output[i] = sum;
         }
         return output;
     }
@@ -224,7 +260,9 @@ private:
     int width;
     int rank = 0;
     float scale = 0.0f;
-    std::vector<float> chunk_weights, chunk_down, chunk_up, salience;
+    float inv_salience_scale = 0.0f;
+    bool learned_converter = false;
+    std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
 };
@@ -488,8 +526,22 @@ static std::vector<double> softmax_top_p(const std::vector<float> & logits, floa
         p *= inv_sum;
     }
     if (top_p < 1.0f) {
-        std::vector<size_t> order(probs.size());
-        std::iota(order.begin(), order.end(), 0);
+        // Filter negligible tail entries before sorting to avoid O(V log V) sort
+        // on large vocabularies; fall back to full sort only if mass is insufficient.
+        const double threshold = std::exp(-18.0) * inv_sum;
+        std::vector<size_t> order;
+        order.reserve(256);
+        double filtered_mass = 0.0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i] >= threshold) {
+                order.push_back(i);
+                filtered_mass += probs[i];
+            }
+        }
+        if (filtered_mass < static_cast<double>(top_p)) {
+            order.resize(probs.size());
+            std::iota(order.begin(), order.end(), 0);
+        }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return probs[a] > probs[b];
         });
@@ -502,13 +554,13 @@ static std::vector<double> softmax_top_p(const std::vector<float> & logits, floa
                 break;
             }
         }
-        for (size_t i = cutoff; i < order.size(); ++i) {
-            probs[order[i]] = 0.0;
-        }
+        std::vector<double> filtered(probs.size(), 0.0);
         const double inv_kept = 1.0 / kept_sum;
         for (size_t i = 0; i < cutoff; ++i) {
-            probs[order[i]] *= inv_kept;
+            const size_t idx = order[i];
+            filtered[idx] = probs[idx] * inv_kept;
         }
+        probs.swap(filtered);
     }
     return probs;
 }

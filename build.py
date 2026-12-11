@@ -80,7 +80,7 @@ def main():
         search_paths.append(cuda)
         cuda_runtime=["-Wl,--no-as-needed","-L",str(cuda),"-lcudart","-lcublas","-lcublasLt","-Wl,--as-needed"]
     search_path=":".join(map(str,search_paths))
-    subprocess.run(["g++","-std=c++17","-O2","-I",str(headers/"include"),
+    subprocess.run(["g++","-std=c++17","-O3","-I",str(headers/"include"),
                     "-I",str(headers/"ggml/include"),"-I",str(headers/"vendor"),
                     str(ROOT/"src/convert_unlock.cpp"),"-L",str(library),
                     "-Wl,--disable-new-dtags",f"-Wl,-rpath,{search_path}",f"-Wl,-rpath-link,{search_path}",

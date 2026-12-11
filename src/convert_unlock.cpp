@@ -28,6 +28,12 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -122,27 +128,76 @@ public:
                     {"tensor_count", gguf_get_n_tensors(header.get())},
                     {"embedding_type", ggml_type_name(embedding_type)},
                     {"embedding_offset", offset}, {"embedding_rows", rows}};
+        embedding_to_float = embedding_type == GGML_TYPE_F32
+            ? nullptr : ggml_get_type_traits(embedding_type)->to_float;
+        require(embedding_type == GGML_TYPE_F32 || embedding_to_float != nullptr,
+                "unsupported token embedding quantization");
+#ifndef _WIN32
+        mapped_fd = ::open(this->path.c_str(), O_RDONLY);
+        if (mapped_fd >= 0) {
+            void * ptr = ::mmap(nullptr, static_cast<size_t>(file_size), PROT_READ, MAP_PRIVATE, mapped_fd, 0);
+            if (ptr != MAP_FAILED) {
+                mapped_base = static_cast<const uint8_t *>(ptr);
+                mapped_size = static_cast<size_t>(file_size);
+            } else {
+                ::close(mapped_fd);
+                mapped_fd = -1;
+            }
+        }
+#endif
     }
 
+    void embedding_into(llama_token token, float * dst) {
+        require(token >= 0 && token < rows, "token outside the GGUF embedding table");
+        const size_t pos = offset + row_bytes * static_cast<size_t>(token);
+        const void * src = nullptr;
+        if (mapped_base != nullptr) {
+            src = mapped_base + pos;
+        } else {
+            if (encoded_scratch.size() < row_bytes) {
+                encoded_scratch.resize(row_bytes);
+            }
+            file.seekg(static_cast<std::streamoff>(pos));
+            require(bool(file.read(encoded_scratch.data(), row_bytes)), "could not read token embedding");
+            src = encoded_scratch.data();
+        }
+        if (embedding_type == GGML_TYPE_F32) {
+            std::memcpy(dst, src, row_bytes);
+        } else {
+            embedding_to_float(src, dst, width);
+        }
+    }
 
     std::vector<float> embedding(llama_token token) {
-        require(token >= 0 && token < rows, "token outside the GGUF embedding table");
-        file.seekg(offset + row_bytes * token);
-        std::vector<char> encoded(row_bytes);
-        require(bool(file.read(encoded.data(), encoded.size())), "could not read token embedding");
         std::vector<float> result(width);
-        if (embedding_type == GGML_TYPE_F32) {
-            std::memcpy(result.data(), encoded.data(), row_bytes);
-        } else {
-            const auto convert = ggml_get_type_traits(embedding_type)->to_float;
-            require(convert != nullptr, "unsupported token embedding quantization");
-            convert(encoded.data(), result.data(), width);
-        }
+        embedding_into(token, result.data());
         return result;
     }
 
+    void normalized_embedding_into(llama_token token, float * dst) {
+        if (!inkling_input) {
+            embedding_into(token, dst);
+            return;
+        }
+        ensure_embedding_norm();
+        embedding_into(token, dst);
+        double squared = 0.0;
+        for (int column = 0; column < width; ++column) {
+            squared += static_cast<double>(dst[column]) * dst[column];
+        }
+        const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
+        for (int column = 0; column < width; ++column) {
+            dst[column] = dst[column] * inverse_rms * embedding_norm[column];
+        }
+    }
+
     std::vector<float> normalized_embedding(llama_token token) {
-        if (!inkling_input) return embedding(token);
+        std::vector<float> row(width);
+        normalized_embedding_into(token, row.data());
+        return row;
+    }
+
+    void ensure_embedding_norm() {
         if (embedding_norm.empty()) {
             std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
                 gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
@@ -169,13 +224,6 @@ public:
             require(std::isfinite(embedding_epsilon) && embedding_epsilon > 0,
                     "invalid source token normalization epsilon");
         }
-        auto row = embedding(token);
-        const double squared = std::inner_product(row.begin(), row.end(), row.begin(), 0.0);
-        const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
-        for (int column = 0; column < width; ++column) {
-            row[column] = row[column] * inverse_rms * embedding_norm[column];
-        }
-        return row;
     }
 
     ~Weights() {
@@ -183,6 +231,14 @@ public:
         if (out_buffer) ggml_backend_buffer_free(out_buffer);
         if (out_ctx) ggml_free(out_ctx);
         if (out_backend) ggml_backend_free(out_backend);
+#ifndef _WIN32
+        if (mapped_base != nullptr) {
+            ::munmap(const_cast<uint8_t *>(mapped_base), mapped_size);
+        }
+        if (mapped_fd >= 0) {
+            ::close(mapped_fd);
+        }
+#endif
     }
 
     std::vector<std::vector<float>> project_logits(const std::vector<float> & hiddens,
@@ -319,6 +375,11 @@ private:
     size_t offset = 0;
     size_t row_bytes = 0;
     ggml_type embedding_type{};
+    ggml_to_float_t embedding_to_float = nullptr;
+    std::vector<char> encoded_scratch;
+    const uint8_t * mapped_base = nullptr;
+    size_t mapped_size = 0;
+    int mapped_fd = -1;
     ggml_backend_t out_backend = nullptr;
     ggml_backend_set_n_threads_t out_set_n_threads = nullptr;
     ggml_gallocr_t out_galloc = nullptr;
@@ -542,8 +603,9 @@ public:
         capture_projected_hidden = use_projected_hidden;
         auto params = llama_context_default_params();
         params.n_ctx = limit;
-        params.n_batch = std::min(limit, 256);
+        params.n_batch = std::min(limit, 512);
         params.n_ubatch = params.n_batch;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         params.n_outputs_max = max_outputs;
         params.n_threads = params.n_threads_batch = threads;
         params.n_rs_seq = rollback;
@@ -787,11 +849,16 @@ private:
         if (selected) {
             const size_t rows_captured = static_cast<size_t>(tensor->ne[1]);
             session.projected_hidden.resize(rows_captured * session.width);
-            for (size_t row = 0; row < rows_captured; ++row) {
-                ggml_backend_tensor_get(tensor,
-                                        session.projected_hidden.data() + row * session.width,
-                                        row * tensor->nb[1],
-                                        session.width * sizeof(float));
+            if (tensor->nb[1] == static_cast<size_t>(session.width) * sizeof(float)) {
+                ggml_backend_tensor_get(tensor, session.projected_hidden.data(), 0,
+                                        rows_captured * session.width * sizeof(float));
+            } else {
+                for (size_t row = 0; row < rows_captured; ++row) {
+                    ggml_backend_tensor_get(tensor,
+                                            session.projected_hidden.data() + row * session.width,
+                                            row * tensor->nb[1],
+                                            session.width * sizeof(float));
+                }
             }
         }
         return true;
