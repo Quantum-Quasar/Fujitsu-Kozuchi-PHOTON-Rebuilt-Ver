@@ -9,7 +9,7 @@ PHOTON Rebuiltは、PHOTONの公開論文を参考にした独自実装です。
 
 PHOTON Rebuiltは、対応するGGUFテキストモデルを `.photon` に変換し、PHOTON HierGenでローカル推論を行うプロジェクトです。**Shino Engine** は、`.photon` を実行するランタイムです。元モデルの重み、階層追加重み、実行設定を一つのファイルに収録します。元の重みはバイト単位でそのまま格納します。
 
-## α1.4（試験版・プレリリース）
+## 現行の試験版 α1.4
 
 [α1.4のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [更新履歴](CHANGELOG.md)
 
@@ -21,23 +21,9 @@ python photon.py chat model.photon --header-first
 
 新版ワーカーと学習済み変換器を含むバンドルが必要です。原文検索と既定動作は従来どおりです。確認したInklingでは、チャットテンプレートのロール境界を示す2トークンを追加します。圧縮されない短文と、ツール宣言または進行中のターンの前置きが保持される場合は、従来の経路を使います。
 
-既評価のLongBench v2開発60問では、公開CLIの正答数が15から19になりました（+6.67ポイント、対応95% CI −1.67〜+16.67）。一般的な精度向上は未確認です。タスクヘッダ全体と明示的な原文復元範囲を使う実験は、[凍結研究版の再現手順](research/header-first-replay/)に分けています。
+既評価のLongBench v2開発60問では、公開CLIの正答数はα1.3の15問から、α1.4で `--header-first` を指定した場合の19問になりました（+6.67ポイント、対応95% CI −1.67〜+16.67）。一般的な精度向上は未確認です。タスクヘッダ全体と明示的な原文復元範囲を使う実験は、[凍結研究版の再現手順](research/header-first-replay/)に分けています。
 
-## α1.3（試験版・プレリリース）
-
-[α1.3のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.3-alpha) · [更新履歴](CHANGELOG.md)
-
-厳格なC++17でのビルド互換性と、記録の復元・指示の保持に関する不具合を修正しました。CPUとCUDAで短文生成を確認済みです。長文読解の改善は未確認です。
-
-α1.2.2では、[PHOTON-Adapter](PHOTON-ADAPTER.md)を独立した研究機能として追加し、[HPCの模擬実行とドライラン](HPC-AGENT.md)に対応しました。通常の `.photon` 変換・推論では使いません。長文読解の改善は確認されていません。
-
-α1.2.1では、オプションのPyTorch MTP校正のメモリ使用量を削減しました。
-
-α1.2ではWindowsのCUDAビルドに対応しました。投稿者がWindows 11 ARM64で確認済みで、Windows x64は未検証です。詳しくは[更新履歴](CHANGELOG.md)をご覧ください。
-
-α1.1.1では、Apple SiliconのCPUビルド、Windows ARM64・Vulkan対応、校正の修正と診断テストを追加しました。詳しくは[更新履歴](CHANGELOG.md)をご覧ください。
-
-α1.1では、公開Inklingサンプル（`.photon`）をLinux上でCUDA推論できるようになりました。[CUDAセットアップ](CUDA.md)をご覧ください。
+過去のリリースについては[更新履歴](CHANGELOG.md)をご覧ください。
 
 これは試験版です。不具合が発生する可能性があります。
 
