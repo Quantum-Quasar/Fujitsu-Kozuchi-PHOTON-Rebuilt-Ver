@@ -557,7 +557,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     const TokenObserver & observe, ResponseStarts starts,
                     const std::vector<llama_token> * teacher = nullptr,
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
-                    bool header_first = false, int inkling_header_begin = -1) {
+                    bool header_first = false, int inkling_header_begin = -1,
+                    bool compact_kv = false) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -577,7 +578,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int transition_tail = complete == 0 && tail + budget >= chunk ? hierarchy.prompt_tail : 0;
     const int rolling_tail = tools.empty() ? hierarchy.prompt_tail : 0;
     // Both sessions request only the last output row, including during batched prefill.
-    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk), threads, true, 1);
+    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk),
+                   threads, true, 1, 0, compact_kv);
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
@@ -586,7 +588,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const bool use_mtp = hierarchy.has_mtp() && !teacher && (sampler == nullptr || sampling.temperature > 0.0f);
     Session local(model, bound, threads, use_mtp,
                   use_mtp ? static_cast<uint32_t>(hierarchy.mtp_steps + 1) : 1,
-                  use_mtp ? hierarchy.mtp_steps : 0);
+                  use_mtp ? hierarchy.mtp_steps : 0, compact_kv);
     const auto before_prefill = Clock::now();
     ResponsePrefix response(std::move(starts));
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
@@ -599,10 +601,18 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int copied = 0;
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
+    int cached_tools_len = 0;
     const auto apply_parent = [&](bool rollover) {
-        local.reset();
-        if (!tools.empty()) {
-            local.append(tools.data(), tools.size());
+        // Preserve static tools KV prefix across chunk rollovers instead of wiping & re-prefilling.
+        if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
+            // Static tools prefix [0, cached_tools_len) remains warm in KV cache.
+        } else {
+            local.reset();
+            cached_tools_len = 0;
+            if (!tools.empty()) {
+                local.append(tools.data(), tools.size());
+                cached_tools_len = static_cast<int>(tools.size());
+            }
         }
         const int hdr_stop = std::min(user_hdr_end, archived);
         const bool has_header = hdr_stop > user_hdr_begin;

@@ -1757,14 +1757,50 @@ private:
         std::string query_text;
         for (int i = query_begin; i < end; ++i) query_text += cache.at(prompt[i]);
         const auto labels = excluded_labels(query_text);
-        static const std::regex reference_pattern(R"([A-Za-z][A-Za-z0-9]{0,15}[-_][0-9][A-Za-z0-9-]{1,20})");
         const bool query_left_continues = reference_continues(query_begin - 1, -1);
         std::vector<std::string> references;
-        for (std::sregex_iterator it(query_text.begin(),query_text.end(),reference_pattern), last;
-             it != last; ++it) {
-            const size_t start = it->position();
-            if (reference_boundary(query_text, start, start + it->length(), query_left_continues, false))
-                references.push_back(it->str());
+        {
+            // Fast O(N) ASCII scanner equivalent to [A-Za-z][A-Za-z0-9]{0,15}[-_][0-9][A-Za-z0-9-]{1,20}
+            // with reference_boundary() check (avoids slow std::regex backtracking).
+            const auto is_alpha = [](unsigned char c) {
+                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            };
+            const auto is_digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+            const auto is_alnum = [&](unsigned char c) { return is_alpha(c) || is_digit(c); };
+            const size_t n = query_text.size();
+            size_t i = 0;
+            while (i < n) {
+                if (!is_alpha(static_cast<unsigned char>(query_text[i]))) {
+                    ++i;
+                    continue;
+                }
+                const size_t start = i;
+                // Only valid if left boundary is not a reference_char.
+                if (start ? reference_char(query_text[start - 1]) : query_left_continues) {
+                    ++i;
+                    continue;
+                }
+                size_t j = start + 1;
+                const size_t max_prefix = std::min(n, start + 16);
+                while (j < max_prefix && is_alnum(static_cast<unsigned char>(query_text[j]))) {
+                    ++j;
+                }
+                if (j < n && (query_text[j] == '-' || query_text[j] == '_') &&
+                    j + 1 < n && is_digit(static_cast<unsigned char>(query_text[j + 1]))) {
+                    size_t k = j + 2;
+                    const size_t max_tail = std::min(n, j + 2 + 20);
+                    while (k < max_tail &&
+                           (is_alnum(static_cast<unsigned char>(query_text[k])) || query_text[k] == '-')) {
+                        ++k;
+                    }
+                    if (k >= j + 3 && reference_boundary(query_text, start, k, query_left_continues, false)) {
+                        references.emplace_back(query_text, start, k - start);
+                        i = k;
+                        continue;
+                    }
+                }
+                ++i;
+            }
         }
         std::unordered_map<std::string,int> query;
         std::unordered_map<uint64_t,int> phrases;
@@ -1794,6 +1830,11 @@ private:
         }
         for (size_t i = 0; i < query.size(); ++i)
             record_weights[i] = std::log1p(double(query_start - begin) / (1.0 + counts[i]));
+        std::unordered_map<uint64_t, double> phrase_weights;
+        phrase_weights.reserve(phrases.size());
+        for (const auto & kv : phrases) {
+            phrase_weights.emplace(kv.first, std::log1p(double(query_start - begin) / (1.0 + kv.second)));
+        }
         std::vector<std::pair<int,int>> candidates;
         candidates.reserve(lines.size());
         const int max_rec = std::max(4, 2 * limit);
@@ -1823,35 +1864,43 @@ private:
                 const int k = index.at(prompt[i]);
                 if (k >= 0) terms |= uint32_t{1} << k;
                 if (i > a) {
-                    const auto p = phrases.find(join(prompt[i-1], prompt[i]));
-                    if (p != phrases.end()) score += std::log1p(double(query_start-begin) / (1.0+p->second));
+                    const auto p = phrase_weights.find(join(prompt[i-1], prompt[i]));
+                    if (p != phrase_weights.end()) score += p->second;
                 }
             }
-            std::string raw;
-            for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
-            const auto heading = record_heading(raw);
-            const auto normalized = labels.empty() ? std::string{} : ascii_lower(trim_spaces(heading));
-            const bool excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
-                return heading.find(label) != std::string_view::npos;
-            });
-            constexpr std::string_view suffix = " only";
+            bool excluded = false;
             bool suffix_excluded = false;
-            if (!excluded && normalized.size() > suffix.size() &&
-                normalized.compare(normalized.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                const auto parent_heading = normalized.substr(0, normalized.size() - suffix.size());
-                suffix_excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
-                    return parent_heading == label || parent_heading + "s" == label;
-                });
-            }
-            const bool has_reference = std::any_of(references.begin(),references.end(),[&](const std::string & ref) {
-                for (size_t start = raw.find(ref); start != std::string::npos; start = raw.find(ref, start + 1)) {
-                    const size_t stop = start + ref.size();
-                    if (reference_boundary(raw, start, stop,
-                            start == 0 && reference_continues(line.first - 1, -1),
-                            stop == raw.size() && reference_continues(line.second, 1))) return true;
+            bool has_reference = false;
+            if (!labels.empty() || !references.empty()) {
+                std::string raw;
+                for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
+                if (!labels.empty()) {
+                    const auto heading = record_heading(raw);
+                    const auto normalized = ascii_lower(trim_spaces(heading));
+                    excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
+                        return heading.find(label) != std::string_view::npos;
+                    });
+                    constexpr std::string_view suffix = " only";
+                    if (!excluded && normalized.size() > suffix.size() &&
+                        normalized.compare(normalized.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                        const auto parent_heading = normalized.substr(0, normalized.size() - suffix.size());
+                        suffix_excluded = std::any_of(labels.begin(), labels.end(), [&](const std::string & label) {
+                            return parent_heading == label || parent_heading + "s" == label;
+                        });
+                    }
                 }
-                return false;
-            });
+                if (!references.empty()) {
+                    has_reference = std::any_of(references.begin(),references.end(),[&](const std::string & ref) {
+                        for (size_t start = raw.find(ref); start != std::string::npos; start = raw.find(ref, start + 1)) {
+                            const size_t stop = start + ref.size();
+                            if (reference_boundary(raw, start, stop,
+                                    start == 0 && reference_continues(line.first - 1, -1),
+                                    stop == raw.size() && reference_continues(line.second, 1))) return true;
+                        }
+                        return false;
+                    });
+                }
+            }
             records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference});
         }
     }
