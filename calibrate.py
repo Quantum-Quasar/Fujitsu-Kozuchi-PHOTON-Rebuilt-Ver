@@ -193,14 +193,41 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
             torch.cat(tid_list),torch.cat(mask_list))
 
 
-def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask):
+def cache_mtp_teacher_logits(model,target_h,mask,max_cache_bytes=256<<20):
+    """Precompute frozen teacher output logits once if they fit within max_cache_bytes."""
+    head=model.get_output_embeddings()
+    vocab=head.weight.shape[0] if head is not None else model.get_input_embeddings().weight.shape[0]
+    n_rows,k,_=target_h.shape
+    needed=n_rows*k*vocab*2
+    if needed>max_cache_bytes:
+        return None
+    cached=torch.empty((n_rows,k,vocab),dtype=torch.float16,device="cpu")
+    with torch.no_grad():
+        for start in range(0,n_rows,32):
+            end=min(n_rows,start+32)
+            sub_mask=mask[start:end].reshape(-1)
+            if not sub_mask.any():
+                continue
+            flat_h=target_h[start:end].reshape(-1,target_h.shape[-1])[sub_mask]
+            proj=project_output_logits(model,flat_h).clamp(-65000,65000).to("cpu",dtype=torch.float16)
+            buf=torch.zeros((end-start)*k,vocab,dtype=torch.float16,device="cpu")
+            buf[sub_mask.cpu()]=proj
+            cached[start:end]=buf.reshape(end-start,k,vocab)
+    return cached
+
+
+def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None):
     draft_h=hierarchy.predict_mtp(h,e)
     # The output head acts independently on each row. Select valid states
     # before projection to avoid materializing vocabulary-sized padded rows.
     valid=mask.reshape(-1)
     d_flat=project_output_logits(model,draft_h.reshape(-1,draft_h.shape[-1])[valid])
     with torch.no_grad():
-        t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
+        if cached_teacher is not None:
+            t_flat=cached_teacher.reshape(-1,cached_teacher.shape[-1])[valid.cpu()].to(
+                device=d_flat.device,dtype=torch.float32)
+        else:
+            t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
     kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
                 log_target=True,reduction="batchmean")
@@ -211,15 +238,17 @@ def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask):
     return kl+0.1*ce,acc
 
 
-def evaluate_mtp(model,hierarchy,samples,batch_size=64):
+def evaluate_mtp(model,hierarchy,samples,batch_size=64,cached_teacher=None):
     h,e,th,tid,mask=samples
     total_loss,total_acc,total_count=0.0,0.0,0
     with torch.no_grad():
         for start in range(0,len(h),batch_size):
             end=min(len(h),start+batch_size)
             weight=int(mask[start:end].sum().item())
+            t_slice=cached_teacher[start:end] if cached_teacher is not None else None
             loss,acc=mtp_batch_loss(model,hierarchy,h[start:end],e[start:end],
-                                    th[start:end],tid[start:end],mask[start:end])
+                                    th[start:end],tid[start:end],mask[start:end],
+                                    cached_teacher=t_slice)
             total_loss+=loss.item()*weight
             total_acc+=acc*weight
             total_count+=weight
@@ -229,7 +258,9 @@ def evaluate_mtp(model,hierarchy,samples,batch_size=64):
 def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
     train_samples=collect_mtp_samples(model,hierarchy,training,tail,device)
     val_samples=collect_mtp_samples(model,hierarchy,validation,tail,device)
-    initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples)
+    train_teacher=cache_mtp_teacher_logits(model,train_samples[2],train_samples[4])
+    val_teacher=cache_mtp_teacher_logits(model,val_samples[2],val_samples[4])
+    initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
     if not np.isfinite(initial_loss):
         raise ValueError("non-finite initial MTP validation loss")
     mtp_params=[hierarchy.mtp_down.weight,hierarchy.mtp_up.weight]
@@ -247,10 +278,13 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
         optimizer.zero_grad()
         if batch_size<len(h):
             indices=torch.randint(0,len(h),(batch_size,),device=device)
+            t_batch=train_teacher[indices.cpu()] if train_teacher is not None else None
             loss,_=mtp_batch_loss(model,hierarchy,h[indices],e[indices],
-                                  th[indices],tid[indices],mask[indices])
+                                  th[indices],tid[indices],mask[indices],
+                                  cached_teacher=t_batch)
         else:
-            loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask)
+            loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask,
+                                  cached_teacher=train_teacher)
         if not torch.isfinite(loss):
             raise ValueError("non-finite MTP calibration loss")
         loss.backward()
@@ -258,7 +292,7 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
         optimizer.step()
         scheduler.step()
         if (step+1)%eval_every==0 or step+1==mtp_steps_total:
-            val_loss,val_acc=evaluate_mtp(model,hierarchy,val_samples)
+            val_loss,val_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
             if np.isfinite(val_loss) and val_loss<best_loss:
                 best_loss,best_acc=val_loss,val_acc
                 best_weights={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()

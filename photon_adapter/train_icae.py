@@ -189,17 +189,22 @@ def main(argv: list[str] | None = None) -> int:
         memory = encoder.encode(doc_emb[None])
         return None, memory
 
+    # Pre-tokenize fact_lines once per row instead of calling tokenizer.encode() every step.
+    for pool in (training, validation):
+        for r in pool:
+            if "_fact_ids" not in r:
+                lines = r.get("fact_lines") or []
+                if lines:
+                    fids = tokenizer.encode("\n".join(lines), add_special_tokens=False)
+                    r["_fact_ids"] = fids[: min(len(fids), args.ae_max_tokens)]
+                else:
+                    r["_fact_ids"] = []
+
     def fact_ae_loss(row: dict, memory, past):
         """Reconstruct only concatenated fact_lines (strong pressure on buried answers)."""
-        lines = row.get("fact_lines") or []
-        if not lines:
-            return memory.new_zeros(())
-        text = "\n".join(lines)
-        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids = row.get("_fact_ids") or []
         if len(ids) < 2:
             return memory.new_zeros(())
-        # Cap for VRAM; facts are short.
-        ids = ids[: min(len(ids), args.ae_max_tokens)]
         ids_t = torch.tensor(ids, device=device)
         emb = embed(ids_t)
         prefix = encoder.ae_prefix(memory)[0]
@@ -219,18 +224,25 @@ def main(argv: list[str] | None = None) -> int:
             fact = fact_ae_loss(row, memory, past)
             loss = ae + args.fact_ae_weight * fact
             return {"total": loss, "ae": ae, "qa": loss.new_zeros(()), "kl": loss.new_zeros(())}
-        # Isolated QA (+ light AE to keep slots grounded)
+        # Isolated QA (+ light AE to keep slots grounded).
+        # Share one student decoder forward pass between CE and KL losses.
         prefix = encoder.qa_prefix(memory, q_emb[None])[0]
-        qa = isolated_qa_loss(
-            model, prefix, r_emb, r_ids, encoder.lora_modules, past_key_values=past,
-        )
-        teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
-        teacher_emb = embed(teacher_ids)
-        response_start = len(doc_ids) + len(q_ids)
-        kl = isolated_qa_kl(
-            model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
-            past_key_values=past,
-        )
+        if len(r_ids) < 1:
+            qa = prefix.new_zeros(())
+            kl = prefix.new_zeros(())
+        else:
+            student_inputs = prefix if len(r_ids) == 1 else torch.cat((prefix, r_emb[:-1]), dim=0)
+            student_logits = ICAEEncoder.decode_frozen(
+                model, student_inputs[None], encoder.lora_modules, past_key_values=past,
+            )[0, -len(r_ids):]
+            qa = torch.nn.functional.cross_entropy(student_logits.float(), r_ids)
+            teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
+            teacher_emb = embed(teacher_ids)
+            response_start = len(doc_ids) + len(q_ids)
+            kl = isolated_qa_kl(
+                model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
+                past_key_values=past, student_logits=student_logits,
+            )
         win_ids, win_emb = ae_window(row, doc_ids, doc_emb, step_index)
         ae = ae_full_loss(
             model, encoder.ae_prefix(memory)[0], win_emb, win_ids, encoder.lora_modules,

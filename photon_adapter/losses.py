@@ -56,14 +56,10 @@ def pool_teacher_to_slots(hidden: "torch.Tensor", soft_tokens: int) -> "torch.Te
     if length < soft_tokens:
         pad = soft_tokens - length
         return F.pad(hidden, (0, 0, 0, pad))
-    # Even segments preserve start/mid/end evidence better than taking only the prefix.
-    edges = torch.linspace(0, length, soft_tokens + 1, device=hidden.device)
-    slots = []
-    for i in range(soft_tokens):
-        left = int(edges[i].item())
-        right = max(left + 1, int(edges[i + 1].item()))
-        slots.append(hidden[left:right].mean(0))
-    return torch.stack(slots, dim=0)
+    # Single fused adaptive average pool avoids soft_tokens GPU->CPU .item() syncs.
+    return F.adaptive_avg_pool1d(
+        hidden.transpose(0, 1).unsqueeze(0), soft_tokens
+    ).squeeze(0).transpose(0, 1)
 
 
 def icae_span_loss(model, soft, prompt_embeds, prompt_ids, span: int, step_index: int):
@@ -153,24 +149,36 @@ def isolated_qa_loss(model, prefix_embeds, response_embeds, response_ids, lora_m
 
 
 def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
-                   response_ids, lora_modules=None, past_key_values=None):
-    """KL(student || teacher) where student cannot see the raw document tokens."""
+                   response_ids, lora_modules=None, past_key_values=None,
+                   student_logits=None, teacher_logits=None):
+    """KL(student || teacher) where student cannot see the raw document tokens.
+
+    Optionally accepts precomputed ``student_logits`` (to share the forward pass
+    with ``isolated_qa_loss``) and cached ``teacher_logits`` to avoid re-running
+    the frozen teacher every step.
+    """
     _require_torch()
     from photon_adapter.icae_encoder import ICAEEncoder
 
     response_len = len(response_ids)
-    response_embeds = teacher_embeds[response_start:response_start + response_len]
-    if response_len == 1:
-        student_inputs = student_prefix
+    if student_logits is not None:
+        student = student_logits
     else:
-        student_inputs = torch.cat((student_prefix, response_embeds[:-1]), dim=0)
-    student = ICAEEncoder.decode_frozen(
-        model, student_inputs[None], lora_modules, past_key_values=past_key_values,
-    )[0, -response_len:]
-    with torch.no_grad():
-        teacher = model(inputs_embeds=teacher_embeds[:-1][None], use_cache=False).logits[
-            0, response_start - 1: response_start - 1 + response_len
-        ]
+        response_embeds = teacher_embeds[response_start:response_start + response_len]
+        if response_len == 1:
+            student_inputs = student_prefix
+        else:
+            student_inputs = torch.cat((student_prefix, response_embeds[:-1]), dim=0)
+        student = ICAEEncoder.decode_frozen(
+            model, student_inputs[None], lora_modules, past_key_values=past_key_values,
+        )[0, -response_len:]
+    if teacher_logits is not None:
+        teacher = teacher_logits.to(device=student.device, dtype=torch.float32)
+    else:
+        with torch.no_grad():
+            teacher = model(inputs_embeds=teacher_embeds[:-1][None], use_cache=False).logits[
+                0, response_start - 1: response_start - 1 + response_len
+            ]
     return F.kl_div(
         F.log_softmax(student.float(), dim=-1),
         F.log_softmax(teacher.float(), dim=-1),
