@@ -1,0 +1,460 @@
+--- a/src/convert_unlock.cpp
++++ b/src/convert_unlock.cpp
+@@ -0,0 +1 @@
++#include <openssl/sha.h>
+@@ -537 +538 @@
+-            void * callback_data = nullptr)
++            void * callback_data = nullptr, json * diagnostic_trace = nullptr)
+@@ -557,2 +558,4 @@
+-        params.cb_eval = use_projected_hidden ? read_projected_hidden : callback;
+-        params.cb_eval_user_data = use_projected_hidden ? this : callback_data;
++        require(!diagnostic_trace || !callback,"diagnostic trace conflicts with custom callback");
++        audit_trace = diagnostic_trace;
++        params.cb_eval = audit_trace ? audit_layer_eval : (use_projected_hidden ? read_projected_hidden : callback);
++        params.cb_eval_user_data = audit_trace || use_projected_hidden ? this : callback_data;
+@@ -778,0 +782,28 @@
++    static bool audit_layer_eval(ggml_tensor * tensor, bool ask, void * data) {
++        auto & session=*static_cast<Session *>(data);
++        const std::string name=ggml_get_name(tensor);
++        const bool qkv=name=="Qcur-0" || name=="Kcur-0" || name=="Vcur-0";
++        const bool softmax=name=="kq_soft_max-0";
++        const bool mask=name=="attn_inp_kq_mask" || name=="self_kq_mask";
++        const bool residual=name=="l_out-0" || name=="attn_out-0" || name=="result_norm";
++        const bool selected=qkv || softmax || mask || residual;
++        const bool projected=read_projected_hidden(tensor,true,data);
++        if (ask) return selected || projected;
++        if (projected) read_projected_hidden(tensor,false,data);
++        if (!selected) return true;
++        json event={{"shape",{tensor->ne[0],tensor->ne[1],tensor->ne[2],tensor->ne[3]}},
++                    {"dtype",ggml_type_name(tensor->type)}};
++        if (!mask && tensor->type==GGML_TYPE_F32 && tensor->nb[0]==sizeof(float) &&
++            tensor->ne[2]>0 && tensor->ne[1]>0) {
++            const size_t width=tensor->ne[0];
++            const size_t heads=qkv ? tensor->ne[1] : 1;
++            std::vector<float> values(heads*width);
++            const auto token_offset=qkv ? (tensor->ne[2]-1)*tensor->nb[2] :
++                (tensor->ne[1]-1)*tensor->nb[1];
++            for (size_t h=0;h<heads;++h)
++                ggml_backend_tensor_get(tensor,values.data()+h*width,token_offset+h*tensor->nb[1],width*sizeof(float));
++            event["last_row"]=values;
++        }
++        (*session.audit_trace)[name]=std::move(event);
++        return true;
++    }
+@@ -809,0 +841 @@
++        if (audit_trace) audit_trace->clear();
+@@ -822,0 +855 @@
++    json * audit_trace = nullptr;
+@@ -2183,0 +2217,42 @@
++
++struct BenchOptions {
++    bool plan = false;
++    bool gaussian = false;
++    bool gaussian_windows = false;
++    bool arc = false;
++    int expected = -1;
++    std::vector<std::array<int, 2>> ranges;
++    std::vector<std::array<int, 2>> task_spans;
++    bool audit_teacher = false;
++    bool audit_capture_prefix = false;
++    std::string isotropic_mode;
++    bool audit_restore_ids = false;
++    std::string header_order;
++    std::vector<std::vector<float>> header_donor;
++    std::vector<std::vector<float>> audit_prefix_override;
++};
++static BenchOptions bench;
++static std::vector<int> bench_offsets(const llama_vocab * vocab,
++                                     const std::vector<llama_token> & prompt,
++                                     const std::string & rendered) {
++    std::string decoded;
++    std::vector<int> offsets;
++    for (llama_token id : prompt) {
++        offsets.push_back(static_cast<int>(decoded.size()));
++        std::vector<char> buf(128);
++        int n = llama_token_to_piece(vocab, id, buf.data(), buf.size(), 0, true);
++        if (n < 0) {
++            buf.resize(-n);
++            n = llama_token_to_piece(vocab, id, buf.data(), buf.size(), 0, true);
++        }
++        require(n >= 0, "cannot decode token for alignment");
++        decoded.append(buf.data(), n);
++    }
++    offsets.push_back(static_cast<int>(decoded.size()));
++    const auto begin = decoded.find(rendered);
++    require(begin != std::string::npos && decoded.find(rendered, begin + 1) == std::string::npos,
++            "cannot establish unique byte alignment for ARC");
++    for (auto & offset : offsets) offset -= static_cast<int>(begin);
++    return offsets;
++}
++static std::vector<int> prompt_offsets;
+@@ -2255,0 +2331,5 @@
++                if (manifest.contains("bench_gaussian")) {
++                    const auto variant = manifest.at("bench_gaussian");
++                    gaussian = std::make_unique<LearnedHierarchy>(
++                        fs::u8path(variant.at("weights").get<std::string>()), weights.width, variant);
++                }
+@@ -2267 +2347,3 @@
+-            return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
++            require(!bench.gaussian || bool(gaussian), "Gaussian sidecar is missing");
++            const auto & hierarchy = bench.gaussian ? *gaussian : *learned;
++            return hiergen(hierarchy, weights, model.get(), prompt, budget, threads, sampler, boundary,
+@@ -2302,0 +2385,20 @@
++    json audit_teacher(const std::vector<llama_token> & prompt,
++                       const std::vector<llama_token> & teacher, int threads, bool reference) {
++        require(bool(learned) && !teacher.empty(),"diagnostic teacher requires learned hierarchy");
++        bench.audit_teacher = true;
++        if (!reference)
++            return hiergen(*learned,weights,model.get(),prompt,teacher.size(),threads,nullptr,{},{},{},&teacher);
++        json layers=json::object();
++        Session flat(model.get(),prompt.size()+teacher.size(),threads,false,1,0,false,nullptr,nullptr,&layers);
++        flat.append(prompt.data(),prompt.size());
++        const auto vocabulary=llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++        json trace=json::array(), layer_steps=json::array();
++        for (size_t j=0;j<teacher.size();++j) {
++            trace.push_back(flat.logits(vocabulary));
++            layer_steps.push_back(layers);
++            if (j+1<teacher.size()) flat.step(teacher[j]);
++        }
++        return {{"mode","baseline"},{"tokens",teacher},{"audit_logits",trace},{"audit_layers",layer_steps},
++                {"initial_raw_positions",prompt.size()}};
++    }
++
+@@ -2532,0 +2635 @@
++    std::unique_ptr<LearnedHierarchy> gaussian;
+@@ -2752 +2855 @@
+-        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix;
++        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, audit_exact;
+@@ -2815,0 +2919,19 @@
++            bench = BenchOptions{};
++            bench.plan = request.value("bench_plan", false);
++            bench.gaussian = request.value("bench_gaussian", false);
++            bench.gaussian_windows = request.value("bench_gaussian_windows", false);
++            bench.arc = request.contains("bench_arc_ranges");
++            bench.isotropic_mode=request.value("isotropic_mode",std::string{});
++            bench.audit_capture_prefix=request.value("audit_capture_prefix",false);
++            bench.expected = request.value("bench_expected_count", -1);
++            bench.audit_restore_ids = request.value("audit_restore_ids",false);
++            bench.header_order=request.value("header_order",std::string{});
++            if (request.contains("header_donor")) {
++                require(!bench.header_order.empty(),"donor requires position audit");
++                bench.header_donor=request.at("header_donor").get<std::vector<std::vector<float>>>();
++            }
++            if (bench.arc) bench.ranges = request.at("bench_arc_ranges").get<std::vector<std::array<int, 2>>>();
++            if (request.contains("bench_task_spans")) {
++                bench.task_spans = request.at("bench_task_spans").get<std::vector<std::array<int, 2>>>();
++                require(bench.arc && bench.task_spans.size() == 2, "task spans require an ARC request");
++            }
+@@ -2821 +2943 @@
+-            reference = offline_probe && request.value("reference", false);
++            reference = request.value("bench_full_context", false) || (offline_probe && request.value("reference", false));
+@@ -2859,0 +2982,12 @@
++            audit_exact = request.contains("audit_exact_prompt_ids");
++            if (audit_exact) {
++                require(reference && !bench.plan && !bench.arc,"exact diagnostic input requires reference mode");
++                const auto supplied = request.at("audit_exact_prompt_ids").get<std::vector<llama_token>>();
++                const auto vocabulary = llama_vocab_n_tokens(vocab);
++                require(!supplied.empty() && supplied.size() < static_cast<size_t>(context_limit) &&
++                            std::all_of(supplied.begin(), supplied.end(), [vocabulary](llama_token t) {
++                                return t >= 0 && t < vocabulary;
++                            }), "invalid exact diagnostic prompt IDs");
++                prompt = supplied;
++            }
++            if (bench.plan) prompt_offsets = bench_offsets(vocab, prompt, text);
+@@ -2862,0 +2997,18 @@
++            if (request.contains("audit_teacher_ids")) {
++                const auto teacher=request.at("audit_teacher_ids").get<std::vector<llama_token>>();
++                const auto vocabulary=llama_vocab_n_tokens(vocab);
++                require(!stream && !bench.plan && !teacher.empty() && teacher.size()<=4 &&
++                            teacher.size()<=static_cast<size_t>(budget) &&
++                            std::all_of(teacher.begin(),teacher.end(),[vocabulary](llama_token id) {
++                                return id>=0 && id<vocabulary;
++                            }),"invalid diagnostic teacher request");
++                if (request.contains("audit_prefix_override")) {
++                    require(!reference,"diagnostic prefix override requires hierarchy mode");
++                    bench.audit_prefix_override =
++                        request.at("audit_prefix_override").get<std::vector<std::vector<float>>>();
++                }
++                auto audit=runtime.audit_teacher(prompt,teacher,threads,reference);
++                if (audit_exact) audit["audit_exact_input_ids"]=prompt;
++                write_json(audit);
++                continue;
++            }
+@@ -2928,0 +3081 @@
++            if (audit_exact) result["audit_exact_input_ids"]=prompt;
+--- a/src/hiergen_model.h
++++ b/src/hiergen_model.h
+@@ -1,0 +2 @@
++#include "isotropic.h"
+@@ -93,0 +95 @@
++
+@@ -94,0 +97,12 @@
++        gaussian_bins.resize(groups * chunk);
++        const double sigma = static_cast<double>(chunk) / 8.0;
++        for (int group = 0; group < groups; ++group) {
++            const double center = (group + 0.5) * chunk / groups;
++            const auto cdf = [&](double boundary) {
++                return 0.5 * (1.0 + std::erf((boundary - center) / (sigma * std::sqrt(2.0))));
++            };
++            const double mass = cdf(chunk) - cdf(0);
++            for (int i = 0; i < chunk; ++i) {
++                gaussian_bins[group * chunk + i] = (cdf(i + 1) - cdf(i)) / mass;
++            }
++        }
+@@ -115,2 +129,12 @@
+-            for (int j = 0; j < width; ++j) {
+-                group[j] += row[j] / group_size;
++            if (bench.gaussian_windows) {
++                for (int g = 0; g < groups; ++g) {
++                    float * sums = pooled.data() + g * width;
++                    const float mass = gaussian_bins[g * chunk + pad + i];
++                    for (int j = 0; j < width; ++j) {
++                        sums[j] += row[j] * mass;
++                    }
++                }
++            } else {
++                for (int j = 0; j < width; ++j) {
++                    group[j] += row[j] / group_size;
++                }
+@@ -226,0 +251 @@
++    std::vector<float> gaussian_bins;
+@@ -573,0 +599,14 @@
++    const bool preserve_task = !bench.task_spans.empty();
++    int task_prefix_end = 0;
++    int task_suffix_start = length;
++    if (preserve_task) {
++        const auto & prefix = bench.task_spans[0];
++        const auto & suffix = bench.task_spans[1];
++        require(prefix[0] == 0 && prefix[1] >= 0 && prefix[1] < suffix[0] &&
++                suffix[0] < length && suffix[1] == length,
++                "invalid task spans");
++        task_prefix_end = prefix[1];
++        task_suffix_start = suffix[0];
++        require(task_prefix_end + length - task_suffix_start <= 2048, "task spans exceed local task budget");
++        require(tools.empty() && turn.prefix.empty(), "task spans require a single supported user request");
++    }
+@@ -577,0 +617,12 @@
++    const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
++    if (bench.plan) {
++        PromptRecall scan(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
++        const int inst = instruction_budget ? scan.last_instruction_start(instruction_budget) : length;
++        const int cutoff = std::min(archive, inst);
++        const auto ids = scan.retrieve_records(cutoff);
++        return {{"count",ids.size()},{"native_ranges",scan.restored()},{"native_ids",ids},{"prompt_ids",prompt},
++                {"offsets",prompt_offsets},{"prompt_tokens",length},
++                {"cutoff",cutoff},{"archive",archive},{"tail",tail},
++                {"latent",hierarchy.has_learned_converter()},{"mtp",hierarchy.has_mtp()},
++                {"chunk",chunk},{"rolling_tail",rolling_tail}};
++    }
+@@ -582 +633 @@
+-    const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
++    const int task_budget = preserve_task ? task_prefix_end + length - task_suffix_start : instruction_budget + 16;
+@@ -584 +635,2 @@
+-                                          instruction_budget + 16 + 4 * hierarchy.retrieval_tokens);
++                                          task_budget + std::max(4 * hierarchy.retrieval_tokens,
++                                          bench.arc ? bench.expected : 0));
+@@ -585,0 +638,4 @@
++    int mixing_calls=0;
++    uint64_t mixing_parent_hash=0;
++    json captured_mixed_prefix;
++    json audit_layers=json::object(),audit_layer_steps=json::array(),audit_parent,audit_prefix;
+@@ -588 +644,2 @@
+-                  use_mtp ? hierarchy.mtp_steps : 0);
++                  use_mtp ? hierarchy.mtp_steps : 0,false,nullptr,nullptr,
++                  bench.audit_teacher ? &audit_layers : nullptr);
+@@ -591,3 +648,4 @@
+-    PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
+-    const int instruction_start = instruction_budget ? recall.last_instruction_start(instruction_budget) : length;
+-    const auto user_header = recall.user_header_range();
++    PromptRecall recall(vocab, prompt, !bench.arc && tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
++    const int instruction_start = preserve_task ? task_suffix_start :
++        (instruction_budget ? recall.last_instruction_start(instruction_budget) : length);
++    const auto user_header = preserve_task ? std::make_pair(0, task_prefix_end) : recall.user_header_range();
+@@ -598,0 +657,23 @@
++    int bench_rebuilds = 0;
++    bool bench_latent = false;
++    double native_recall_s = 0;
++    json bench_actual_ranges = json::array();
++    std::vector<llama_token> audit_restored;
++    const bool order_audit = !bench.header_order.empty();
++    require(!order_audit || (bench.arc && preserve_task &&
++             (bench.header_order=="latent_first" || bench.header_order=="header_first")),"invalid task header order");
++    const bool header_first=bench.header_order=="header_first";
++    json header_audit=json::object();
++    const auto prefix_sha=[](const std::vector<std::vector<float>> & rows) {
++        std::vector<float> flat;
++        for (const auto & row:rows) flat.insert(flat.end(),row.begin(),row.end());
++        unsigned char digest[SHA256_DIGEST_LENGTH];
++        SHA256(reinterpret_cast<const unsigned char *>(flat.data()),flat.size()*sizeof(float),digest);
++        static const char hex[]="0123456789abcdef";
++        std::string value;
++        for (const auto byte:digest) {
++            value.push_back(hex[byte>>4]);
++            value.push_back(hex[byte&15]);
++        }
++        return value;
++    };
+@@ -599,0 +681 @@
++        require(!order_audit || !rollover,"header order audit disallows generation rollover");
+@@ -603,0 +686,9 @@
++        const int hdr_stop = std::min(user_hdr_end, archived);
++        const auto append_header=[&]() {
++            if (order_audit) {
++                header_audit["header_start"]=local.position;
++                header_audit["header_ids"]=std::vector<llama_token>(prompt.begin()+user_hdr_begin,prompt.begin()+hdr_stop);
++            }
++            if (hdr_stop > user_hdr_begin) local.append(prompt.data()+user_hdr_begin,hdr_stop-user_hdr_begin);
++        };
++        if (header_first) append_header();
+@@ -605 +696,38 @@
+-            const auto prefix_latents = hierarchy.condition(coarse.hidden());
++            auto parent=coarse.hidden();
++            auto prefix_latents = hierarchy.condition(parent);
++            if (!bench.audit_prefix_override.empty()) {
++                require(bench.audit_teacher && !rollover &&
++                    bench.audit_prefix_override.size()==prefix_latents.size(),"invalid diagnostic prefix override");
++                for (size_t i=0;i<prefix_latents.size();++i)
++                    require(bench.audit_prefix_override[i].size()==prefix_latents[i].size() &&
++                            std::all_of(bench.audit_prefix_override[i].begin(),bench.audit_prefix_override[i].end(),
++                                        [](float v) { return std::isfinite(v); }),"invalid diagnostic prefix row");
++                prefix_latents=bench.audit_prefix_override;
++            }
++            if (order_audit) {
++                header_audit["matching_prefix_sha"]=prefix_sha(prefix_latents);
++                if (!bench.header_donor.empty()) {
++                    require(bench.header_donor.size()==prefix_latents.size(),"invalid donor row count");
++                    for (size_t j=0;j<prefix_latents.size();++j)
++                        require(bench.header_donor[j].size()==prefix_latents[j].size() &&
++                              std::all_of(bench.header_donor[j].begin(),bench.header_donor[j].end(),
++                                  [](float x){return std::isfinite(x);}),"invalid donor prefix row");
++                    prefix_latents=bench.header_donor;
++                }
++                header_audit["prefix_sha"]=prefix_sha(prefix_latents);
++                header_audit["prefix_start"]=local.position;
++                header_audit["prefix_rows"]=prefix_latents.size();
++            }
++            if (bench.audit_teacher || bench.audit_capture_prefix) {
++                audit_parent=parent;
++                audit_prefix=prefix_latents;
++            }
++            if (!bench.isotropic_mode.empty()) {
++                mixing_parent_hash=0xcbf29ce484222325ULL;
++                const auto * bytes=reinterpret_cast<const unsigned char *>(parent.data());
++                for (size_t j=0;j<parent.size()*sizeof(float);++j)
++                    mixing_parent_hash=(mixing_parent_hash^bytes[j])*0x100000001b3ULL;
++                isotropic_mix(prefix_latents,bench.isotropic_mode);
++                ++mixing_calls;
++                if (bench.audit_teacher || bench.audit_capture_prefix) captured_mixed_prefix=prefix_latents;
++            }
+@@ -610,0 +739 @@
++                bench_latent = true;
+@@ -617,4 +746 @@
+-        const int hdr_stop = std::min(user_hdr_end, archived);
+-        if (hdr_stop > user_hdr_begin) {
+-            local.append(prompt.data() + user_hdr_begin, hdr_stop - user_hdr_begin);
+-        }
++        if (!header_first) append_header();
+@@ -622 +748,25 @@
+-        const auto recovered = recall.retrieve_records(search_end);
++        ++bench_rebuilds;
++        std::vector<llama_token> recovered;
++        if (bench.arc) {
++            int previous = 0;
++            for (const auto & span : bench.ranges) {
++                const int first = span[0], last = span[1];
++                require(first >= previous && first >= user_hdr_end && first < last && last <= search_end,
++                        "invalid/exposed ARC span");
++                require(std::none_of(prompt.begin()+first, prompt.begin()+last,
++                        [&](llama_token token){return llama_vocab_is_control(vocab, token);}),
++                        "ARC span contains a control token");
++                recovered.insert(recovered.end(), prompt.begin()+first, prompt.begin()+last);
++                previous = last;
++            }
++            bench_actual_ranges = bench.ranges;
++        } else {
++            const auto selection_start = Clock::now();
++            recovered = recall.retrieve_records(search_end);
++            native_recall_s += std::chrono::duration<double>(Clock::now()-selection_start).count();
++            bench_actual_ranges = recall.restored();
++        }
++        require(bench.expected < 0 || static_cast<int>(recovered.size()) == bench.expected,
++                "unmatched recovered token budget");
++        if (bench.audit_restore_ids) audit_restored=recovered;
++        if (order_audit) header_audit["recovered_start"]=local.position;
+@@ -626,0 +777,4 @@
++        if (order_audit) {
++            header_audit["suffix_start"]=local.position;
++            header_audit["suffix_ids"]=std::vector<llama_token>(prompt.begin()+std::min(inst_copy_start,archived),prompt.begin()+archived);
++        }
+@@ -651,0 +806,4 @@
++    if (order_audit) {
++        header_audit["tail_start"]=local.position;
++        header_audit["tail_ids"]=current;
++    }
+@@ -655,0 +814 @@
++    const int initial_positions=local.position;
+@@ -660,0 +820 @@
++    json audit_logits = json::array();
+@@ -672,0 +833,2 @@
++                if (bench.audit_teacher) audit_logits.push_back(logits);
++                if (bench.audit_teacher) audit_layer_steps.push_back(audit_layers);
+@@ -900,0 +1063,13 @@
++    result["bench_rebuilds"] = bench_rebuilds;
++    result["bench_latent"] = bench_latent;
++    if (order_audit) {
++        header_audit["initial_positions"]=initial_positions;
++        result["header_audit"]=header_audit;
++    }
++    result["isotropic_calls"]=mixing_calls;
++    result["isotropic_parent_fnv64"]=mixing_parent_hash;
++    if (!captured_mixed_prefix.is_null()) result["isotropic_prefix"]=captured_mixed_prefix;
++    result["bench_ranges"] = bench_actual_ranges;
++    if (bench.audit_restore_ids) result["audit_restored_ids"]=audit_restored;
++    if (preserve_task) result["bench_task_spans"] = bench.task_spans;
++    result["native_recall_s"] = native_recall_s;
+@@ -901,0 +1077,9 @@
++    if (bench.audit_teacher) {
++        result["audit_logits"]=audit_logits;
++        result["audit_layers"]=audit_layer_steps;
++    }
++    if (bench.audit_teacher || bench.audit_capture_prefix) {
++        result["audit_prefix"]=audit_prefix;
++        result["audit_parent"]=audit_parent;
++        result["audit_initial_positions"]=initial_positions;
++    }
+--- /dev/null
++++ b/src/isotropic.h
+@@ -0,0 +1,33 @@
++#pragma once
++static void isotropic_mix(std::vector<std::vector<float>> & rows, const std::string & mode) {
++    if (mode == "identity") return;
++    require(mode == "mix" || mode == "scale","invalid isotropic mode");
++    require(rows.size()==16 && !rows.front().empty(),"expected sixteen prefix rows");
++    std::vector<double> mean(rows.front().size(),0.0);
++    double norm2=0.0;
++    for (const auto & row: rows) {
++        require(row.size()==mean.size(),"invalid prefix width");
++        for (size_t j=0;j<row.size();++j) {
++            const double v=row[j];
++            require(std::isfinite(v),"nonfinite isotropic prefix");
++            mean[j]+=v/rows.size();
++            norm2+=v*v;
++        }
++    }
++    if (mode=="mix") {
++        for (auto & row:rows)
++            for (size_t j=0;j<row.size();++j)
++                row[j]=static_cast<float>(mean[j]+0.5*(double(row[j])-mean[j]));
++        return;
++    }
++    double target=0.0;
++    for (const auto & row:rows)
++        for (size_t j=0;j<row.size();++j) {
++            const float v=static_cast<float>(mean[j]+0.5*(double(row[j])-mean[j]));
++            target+=double(v)*v;
++        }
++    const double factor=norm2>0.0 ? std::sqrt(target/norm2) : 1.0;
++    for (auto & row:rows)
++        for (auto & v:row)
++            v=static_cast<float>(double(v)*factor);
++}

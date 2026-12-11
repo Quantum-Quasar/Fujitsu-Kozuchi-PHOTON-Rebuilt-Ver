@@ -2258,14 +2258,18 @@ public:
     }
 
     bool portable_mode() const { return manifest.at("format") == portable_format; }
+    bool supports_header_first() const {
+        return portable_mode() && learned && learned->has_learned_converter();
+    }
 
     json generate(const std::vector<llama_token> & prompt, int budget, int threads,
                   llama_sampler * sampler = nullptr, const TextBoundary & boundary = {},
                   const TokenObserver & observe = {}, ResponseStarts starts = {},
-                  SamplingParams sampling = {}, RenderedUserSpan rendered = {}) {
+                  SamplingParams sampling = {}, RenderedUserSpan rendered = {},
+                  bool header_first = false, int inkling_header_begin = -1) {
         if (learned) {
             return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
-                           observe, std::move(starts), nullptr, sampling, rendered);
+                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin);
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -2745,11 +2749,12 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     };
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
-                {"framed_tools", !portable}});
+                {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
-        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix;
+        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first;
+        int inkling_header_begin = -1;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
         ResponseStarts starts;
@@ -2821,6 +2826,9 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             reference = offline_probe && request.value("reference", false);
             omit_initial_prefix = offline_probe && request.value("omit_initial_prefix", false);
             require(!omit_initial_prefix || (!reference && !stream), "initial prefix ablation is offline only");
+            header_first = request.value("header_first", false);
+            require(!header_first || runtime.supports_header_first(),
+                    "header-first requires a portable bundle with a learned converter");
             framed = request.value("framed", false);
             stop_at_text_end = request.value("stop_at_text_end", !framed);
             temperature = request.at("temperature").get<float>();
@@ -2859,6 +2867,15 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             prompt = tokenize(runtime.get(), text, context_limit - 1);
             if (portable && request.contains("rendered_user_bytes"))
                 rendered = rendered_user_span(runtime.get(), text, prompt, request["rendered_user_bytes"]);
+            if (header_first && request.contains("header_user_bytes")) {
+                const auto bounds = rendered_user_span(runtime.get(), text, prompt, request["header_user_bytes"]);
+                const auto user = control_token("<|message_user|>");
+                const auto content = control_token("<|content_text|>");
+                if (user != LLAMA_TOKEN_NULL && content != LLAMA_TOKEN_NULL &&
+                    bounds.begin >= 2 && prompt[bounds.begin - 2] == user && prompt[bounds.begin - 1] == content) {
+                    inkling_header_begin = bounds.begin - 2;
+                }
+            }
             budget = std::min(requested, context_limit - static_cast<int>(prompt.size()));
             if (offline_probe && request.value("state_footprint", false)) {
                 require(!stream, "state footprint is an offline diagnostic");
@@ -2922,7 +2939,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 : reference
                     ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
                     : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
-                                       SamplingParams{temperature, top_p, seed}, rendered);
+                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin);
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }

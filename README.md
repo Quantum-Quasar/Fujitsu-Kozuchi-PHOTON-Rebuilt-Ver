@@ -9,6 +9,20 @@ This is an unofficial implementation, not an official Fujitsu project.
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
+## α1.4 (experimental prerelease)
+
+[α1.4 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [Changelog](CHANGELOG.md)
+
+Opt in to placing the archived user role header before the learned HierGen prefix with:
+
+```bash
+python photon.py chat model.photon --header-first
+```
+
+The flag requires an updated worker and a bundle with a learned converter. The built-in reader and default behavior are unchanged. The tested Inkling path adds two template role markers. Short uncompressed prompts and turns with a retained tool declaration or active turn prefix use the existing path.
+
+On 60 previously evaluated LongBench v2 development questions, the public CLI changed from 15 to 19 correct answers (+6.67 percentage points, paired 95% CI −1.67 to +16.67). A general accuracy gain remains unverified. The optional [frozen research replay](research/header-first-replay/) uses a separate worker with a full task header and explicit original-text ranges.
+
 ## α1.3 (experimental prerelease)
 
 [α1.3 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.3-alpha) · [Changelog](CHANGELOG.md)

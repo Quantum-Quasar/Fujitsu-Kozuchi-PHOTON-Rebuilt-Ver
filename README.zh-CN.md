@@ -9,6 +9,20 @@ PHOTON Rebuilt 是参考公开发表的 PHOTON 论文独立实现的项目。
 
 PHOTON Rebuilt 将兼容的 GGUF 文本模型转换为 `.photon` 模型包，以便通过 PHOTON HierGen 在本地运行。**Shino Engine** 是加载这些模型包的运行时。模型包包含原模型权重、层级附加权重和运行配置。原模型权重按原字节保存。
 
+## α1.4（试验版・预发布）
+
+[α1.4 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [更新日志](CHANGELOG.md)
+
+可用以下选项让已归档的用户角色标头先于训练好的 HierGen 潜在前缀进入局部解码器。
+
+```bash
+python photon.py chat model.photon --header-first
+```
+
+此选项需要新版 worker 和含已训练转换器的模型包。默认行为和内置检索保持不变。已测试的 Inkling 路径添加两个聊天模板的角色标记。未压缩的短输入以及保留工具声明或当前轮次前缀的输入沿用原有路径。
+
+在先前评估过的 60 道 LongBench v2 开发题上，公开 CLI 的正确数由 15 增至 19（+6.67 个百分点，配对 95% 区间 −1.67 至 +16.67）。通用准确率提升仍待验证。[冻结研究版的复现步骤](research/header-first-replay/)使用独立的 worker、完整任务标头和指定的原文恢复范围。
+
 ## α1.3（试验版・预发布）
 
 [α1.3 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.3-alpha) · [更新日志](CHANGELOG.md)

@@ -2,6 +2,11 @@
 
 ## Unreleased / 未リリース / 尚未发布
 
+## α1.4 — 2026-12-11
+
+- 通常CLIに試験用の `chat --header-first` を追加。既定動作と原文検索は維持し、条件を満たすチャットのユーザーロールヘッダを学習済み潜在行の前に置きます。 / Add experimental `chat --header-first`. Preserve the default behavior and built-in reader. For eligible chat prompts, prefill the user role header before the learned prefix. / 新增试验选项 `chat --header-first`。保留默认行为及内置检索，在符合条件时将用户角色标头放在已训练的潜在前缀之前。
+- タスクヘッダと原文復元範囲を固定した研究ワーカーの1問再現を追加。 / Include a one-case replay of the research worker with frozen task and readback ranges. / 提供冻结任务标头及原文恢复范围的研究 worker 单题复现。
+
 ## α1.3 — 2026-12-10
 
 - [PR #30](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/30) 見出し末尾の only を考慮し、復元トークン数・バイト数を増やさず除外を反映。 / Honor terminal «only» in selected headings without increasing recall tokens or bytes. / 处理标题末尾的 only，并保持恢复的 token 数和字节数不增加。

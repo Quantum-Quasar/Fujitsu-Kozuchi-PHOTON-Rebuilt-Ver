@@ -9,6 +9,20 @@ PHOTON Rebuiltは、PHOTONの公開論文を参考にした独自実装です。
 
 PHOTON Rebuiltは、対応するGGUFテキストモデルを `.photon` に変換し、PHOTON HierGenでローカル推論を行うプロジェクトです。**Shino Engine** は、`.photon` を実行するランタイムです。元モデルの重み、階層追加重み、実行設定を一つのファイルに収録します。元の重みはバイト単位でそのまま格納します。
 
+## α1.4（試験版・プレリリース）
+
+[α1.4のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [更新履歴](CHANGELOG.md)
+
+次のオプションで、アーカイブ済みのユーザーロールヘッダを、学習済みHierGenの潜在行より先に局所デコーダへ渡せます。
+
+```bash
+python photon.py chat model.photon --header-first
+```
+
+新版ワーカーと学習済み変換器を含むバンドルが必要です。原文検索と既定動作は従来どおりです。確認したInklingでは、チャットテンプレートのロール境界を示す2トークンを追加します。圧縮されない短文と、ツール宣言または進行中のターンの前置きが保持される場合は、従来の経路を使います。
+
+既評価のLongBench v2開発60問では、公開CLIの正答数が15から19になりました（+6.67ポイント、対応95% CI −1.67〜+16.67）。一般的な精度向上は未確認です。タスクヘッダ全体と明示的な原文復元範囲を使う実験は、[凍結研究版の再現手順](research/header-first-replay/)に分けています。
+
 ## α1.3（試験版・プレリリース）
 
 [α1.3のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.3-alpha) · [更新履歴](CHANGELOG.md)

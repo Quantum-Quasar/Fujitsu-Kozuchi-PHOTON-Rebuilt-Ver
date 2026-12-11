@@ -556,7 +556,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     llama_sampler * sampler, const TextBoundary & boundary,
                     const TokenObserver & observe, ResponseStarts starts,
                     const std::vector<llama_token> * teacher = nullptr,
-                    SamplingParams sampling = {}, RenderedUserSpan rendered = {}) {
+                    SamplingParams sampling = {}, RenderedUserSpan rendered = {},
+                    bool header_first = false, int inkling_header_begin = -1) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -596,11 +597,16 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
     int archived = archive;
     int copied = 0;
+    int header_first_rebuilds = 0;
+    std::vector<llama_token> header_first_ids;
     const auto apply_parent = [&](bool rollover) {
         local.reset();
         if (!tools.empty()) {
             local.append(tools.data(), tools.size());
         }
+        const int hdr_stop = std::min(user_hdr_end, archived);
+        const bool has_header = hdr_stop > user_hdr_begin;
+        bool moved_header = false;
         if (use_latent_prefix) {
             const auto prefix_latents = hierarchy.condition(coarse.hidden());
             const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
@@ -608,14 +614,27 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
                 });
             if (non_zero_prefix) {
+                if (header_first && tools.empty() && turn.prefix.empty()) {
+                    if (has_header && hdr_stop == user_hdr_end && rendered.end > rendered.begin) {
+                        local.append(prompt.data() + user_hdr_begin, hdr_stop - user_hdr_begin);
+                        moved_header = true;
+                        header_first_ids.assign(prompt.begin() + user_hdr_begin, prompt.begin() + hdr_stop);
+                        ++header_first_rebuilds;
+                    } else if (inkling_header_begin >= 0 &&
+                               inkling_header_begin + 2 <= std::min(archived, instruction_start)) {
+                        local.append(prompt.data() + inkling_header_begin, 2);
+                        header_first_ids.assign(prompt.begin() + inkling_header_begin,
+                                                prompt.begin() + inkling_header_begin + 2);
+                        ++header_first_rebuilds;
+                    }
+                }
                 local.prefill_latents(prefix_latents, true, use_mtp);
             }
         }
         if (!turn.prefix.empty()) {
             local.append(turn.prefix.data(), turn.prefix.size());
         }
-        const int hdr_stop = std::min(user_hdr_end, archived);
-        if (hdr_stop > user_hdr_begin) {
+        if (has_header && !moved_header) {
             local.append(prompt.data() + user_hdr_begin, hdr_stop - user_hdr_begin);
         }
         const int search_end = std::min(archived, instruction_start);
@@ -898,6 +917,10 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     if (rendered.end > rendered.begin)
         result["rendered_user_span_tokens"] = rendered.end - rendered.begin;
+    if (header_first) {
+        result["header_first_rebuilds"] = header_first_rebuilds;
+        result["header_first_ids"] = header_first_ids;
+    }
     if (teacher) result["teacher_nll"] = teacher_nll;
     return result;
 }

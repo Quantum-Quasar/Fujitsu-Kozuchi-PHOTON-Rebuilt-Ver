@@ -52,12 +52,13 @@ def chat_template(source):
     return render
 
 
-def render_request(render, history):
+def render_request(render, history, *, header_first=False):
     if render is None:
         return {"messages": history}
     text = render(history)
     request = {"prompt": text}
-    if getattr(render, "preserve_inkling", False):
+    inkling = getattr(render, "preserve_inkling", False)
+    if inkling and not header_first:
         return request
     # Use the GGUF's actual rendering, not an architecture-name whitelist.
     # Do not send a modified prompt, and fall back if the template changes it.
@@ -85,12 +86,13 @@ def render_request(render, history):
     middle, after = marked.split(end) if end in marked else ("", "")
     if not middle or before + middle + after != text:
         return request
-    request["rendered_user_bytes"] = [len(before.encode("utf-8")),
+    bounds_key = "header_user_bytes" if inkling else "rendered_user_bytes"
+    request[bounds_key] = [len(before.encode("utf-8")),
                                       len((before + middle).encode("utf-8"))]
     return request
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options):
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            encoding="utf-8",bufsize=1) as proc:
@@ -98,8 +100,11 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
             proc.stdin.write(json.dumps(config,ensure_ascii=False)+"\n")
             proc.stdin.flush()
             first=proc.stdout.readline()
-            if not first or not json.loads(first).get("ready"):
+            ready = json.loads(first) if first else {}
+            if not ready.get("ready"):
                 raise RuntimeError("Shino Engine worker failed during startup")
+            if header_first and not ready.get("header_first"):
+                raise RuntimeError("--header-first requires an α1.4-compatible worker and a bundle with a learned converter")
             history=[]
             while True:
                 if prompt is None:
@@ -115,9 +120,11 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 else:
                     text=prompt
                 history.append({"role":"user","content":text})
-                document=render_request(render, history)
+                document=render_request(render, history, header_first=header_first)
                 request={**document,"budget":max_tokens,"stream":True,
                          "temperature":0,"top_p":1,"seed":42}
+                if header_first:
+                    request["header_first"] = True
                 proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
                 proc.stdin.flush()
                 decoder=codecs.getincrementaldecoder("utf-8")("replace")
@@ -162,13 +169,15 @@ def chat_command(argv):
     parser.add_argument("--max-tokens",type=int,default=256)
     parser.add_argument("--context",type=int,default=65536)
     parser.add_argument("--prompt")
+    parser.add_argument("--header-first", action="store_true",
+                        help="Prefill eligible chat role tokens before the learned HierGen prefix")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     args=parser.parse_args(argv)
     require_gpu(parser,args)
     config=resolve(args.bundle,args.bundle_cache)
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
-         gpu_arguments(args))
+         gpu_arguments(args), header_first=args.header_first)
     return 0
 
 
