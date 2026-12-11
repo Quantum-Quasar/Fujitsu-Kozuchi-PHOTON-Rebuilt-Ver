@@ -21,6 +21,7 @@ from photon_adapter.losses import (
     icae_span_loss,
     pool_teacher_to_slots,
     response_kl_loss,
+    response_ntp_and_kl_loss,
     response_ntp_loss,
     teacher_prompt_hidden,
     weighted_total,
@@ -129,12 +130,35 @@ def main(argv: list[str] | None = None) -> int:
         conditioned = injector(soft[None], live[None])[0]
         return ids, embeds, offset, prompt_embeds, soft, conditioned
 
+    # Cache frozen-backbone teacher targets per row (backbone is frozen & eval-mode).
+    s1_target_cache: dict[int, torch.Tensor] = {}
+    s3_teacher_cache: dict[int, torch.Tensor] = {}
+
+    def get_s1_target(row_key: int, prompt_embeds):
+        target = s1_target_cache.get(row_key)
+        if target is None:
+            teacher = teacher_prompt_hidden(model, prompt_embeds)
+            target = pool_teacher_to_slots(teacher, soft_tokens).detach().cpu()
+            s1_target_cache[row_key] = target
+        return target.to(device=device, non_blocking=True)
+
+    def get_s3_teacher_log_probs(row_key: int, embeds, offset: int, response_len: int):
+        cached = s3_teacher_cache.get(row_key)
+        if cached is None:
+            with torch.no_grad():
+                teacher = model(inputs_embeds=embeds[:-1][None], use_cache=False).logits[
+                    0, offset - 1: offset - 1 + response_len
+                ]
+                cached = F.log_softmax(teacher.float(), dim=-1).detach().cpu()
+            s3_teacher_cache[row_key] = cached
+        return cached.to(device=device, non_blocking=True)
+
     def stage_loss(stage, row, step_index: int):
         ids, embeds, offset, prompt_embeds, soft, conditioned = encode_row(row)
+        row_key = id(row)
         parts = {}
         if stage.hidden_weight > 0:
-            teacher = teacher_prompt_hidden(model, prompt_embeds)
-            target = pool_teacher_to_slots(teacher, soft_tokens)
+            target = get_s1_target(row_key, prompt_embeds)
             parts["hidden"] = F.mse_loss(soft.float(), target)
         if stage.icae_weight > 0:
             parts["icae"] = icae_span_loss(
@@ -144,10 +168,18 @@ def main(argv: list[str] | None = None) -> int:
             parts["recon_mse"] = chunk_mse_loss(
                 soft, prompt_embeds, args.chunk, soft_tokens, width,
             )
-        if stage.ntp_weight > 0:
+        if stage.ntp_weight > 0 and stage.kl_weight > 0:
+            t_lp = get_s3_teacher_log_probs(row_key, embeds, offset, len(ids) - offset)
+            parts["ntp"], parts["kl"] = response_ntp_and_kl_loss(
+                model, conditioned, embeds, ids, offset, teacher_log_probs=t_lp,
+            )
+        elif stage.ntp_weight > 0:
             parts["ntp"] = response_ntp_loss(model, conditioned, embeds, ids, offset)
-        if stage.kl_weight > 0:
-            parts["kl"] = response_kl_loss(model, conditioned, embeds, ids, offset)
+        elif stage.kl_weight > 0:
+            t_lp = get_s3_teacher_log_probs(row_key, embeds, offset, len(ids) - offset)
+            parts["kl"] = response_kl_loss(
+                model, conditioned, embeds, ids, offset, teacher_log_probs=t_lp,
+            )
         if stage.consistency_weight > 0:
             parts["consistency"] = encoder.recursive_consistency(prompt_embeds.float()[None])
         if not parts:
