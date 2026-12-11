@@ -179,6 +179,7 @@ public:
     }
 
     ~Weights() {
+        if (out_graph_ctx) ggml_free(out_graph_ctx);
         if (out_galloc) ggml_gallocr_free(out_galloc);
         if (out_buffer) ggml_backend_buffer_free(out_buffer);
         if (out_ctx) ggml_free(out_ctx);
@@ -189,37 +190,44 @@ public:
                                                    int count, int vocabulary, int threads) {
         require(count > 0 && hiddens.size() == static_cast<size_t>(count) * width,
                 "invalid MTP hidden batch size");
-        ensure_output_projection();
+        ensure_output_projection(prefer_gpu_projection);
         require(vocabulary > 0 && vocabulary <= out_rows, "output projection vocabulary mismatch");
         if (out_set_n_threads && out_threads != threads) {
             out_set_n_threads(out_backend, threads);
             out_threads = threads;
         }
-        std::vector<uint8_t> meta(ggml_tensor_overhead() * 8 + ggml_graph_overhead());
-        ggml_init_params gparams{meta.size(), meta.data(), true};
-        std::unique_ptr<ggml_context, decltype(&ggml_free)> gctx(ggml_init(gparams), ggml_free);
-        require(bool(gctx), "could not allocate MTP projection graph context");
-        ggml_tensor * input = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, width, count);
-        ggml_set_input(input);
-        ggml_tensor * logits = ggml_mul_mat(gctx.get(), out_weight, input);
-        if (out_bias) {
-            logits = ggml_add(gctx.get(), logits, out_bias);
+        if (out_graph_count != count) {
+            if (out_graph_ctx) {
+                ggml_free(out_graph_ctx);
+                out_graph_ctx = nullptr;
+            }
+            out_graph_meta.assign(ggml_tensor_overhead() * 8 + ggml_graph_overhead(), 0);
+            ggml_init_params gparams{out_graph_meta.size(), out_graph_meta.data(), true};
+            out_graph_ctx = ggml_init(gparams);
+            require(out_graph_ctx != nullptr, "could not allocate MTP projection graph context");
+            out_input = ggml_new_tensor_2d(out_graph_ctx, GGML_TYPE_F32, width, count);
+            ggml_set_input(out_input);
+            out_logits = ggml_mul_mat(out_graph_ctx, out_weight, out_input);
+            if (out_bias) {
+                out_logits = ggml_add(out_graph_ctx, out_logits, out_bias);
+            }
+            ggml_set_output(out_logits);
+            out_graph = ggml_new_graph(out_graph_ctx);
+            ggml_build_forward_expand(out_graph, out_logits);
+            require(ggml_gallocr_alloc_graph(out_galloc, out_graph),
+                    "could not allocate MTP projection compute graph");
+            out_graph_count = count;
         }
-        ggml_set_output(logits);
-        ggml_cgraph * graph = ggml_new_graph(gctx.get());
-        ggml_build_forward_expand(graph, logits);
-        require(ggml_gallocr_alloc_graph(out_galloc, graph),
-                "could not allocate MTP projection compute graph");
-        ggml_backend_tensor_set(input, hiddens.data(), 0,
+        ggml_backend_tensor_set(out_input, hiddens.data(), 0,
                                 static_cast<size_t>(count) * width * sizeof(float));
-        require(ggml_backend_graph_compute(out_backend, graph) == GGML_STATUS_SUCCESS,
+        require(ggml_backend_graph_compute(out_backend, out_graph) == GGML_STATUS_SUCCESS,
                 "MTP output projection compute failed");
-        std::vector<float> flat(static_cast<size_t>(count) * out_rows);
-        ggml_backend_tensor_get(logits, flat.data(), 0, flat.size() * sizeof(float));
+        out_flat.resize(static_cast<size_t>(count) * out_rows);
+        ggml_backend_tensor_get(out_logits, out_flat.data(), 0, out_flat.size() * sizeof(float));
         std::vector<std::vector<float>> result;
         result.reserve(count);
         for (int i = 0; i < count; ++i) {
-            const float * row = flat.data() + static_cast<size_t>(i) * out_rows;
+            const float * row = out_flat.data() + static_cast<size_t>(i) * out_rows;
             result.emplace_back(row, row + vocabulary);
         }
         return result;
@@ -228,10 +236,11 @@ public:
     fs::path path;
     int width = 0;
     bool token_conditioned = false;
+    bool prefer_gpu_projection = false;
     json identity;
 
 private:
-    void ensure_output_projection() {
+    void ensure_output_projection(bool prefer_gpu) {
         if (out_weight) {
             return;
         }
@@ -270,10 +279,19 @@ private:
                     "output bias tensor extends beyond GGUF");
         }
 
-        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        require(dev != nullptr, "CPU ggml backend unavailable for MTP output projection");
-        out_backend = ggml_backend_dev_init(dev, nullptr);
-        require(out_backend != nullptr, "could not initialize CPU ggml backend for MTP");
+        ggml_backend_dev_t dev = nullptr;
+        if (prefer_gpu) {
+            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (dev != nullptr) {
+                out_backend = ggml_backend_dev_init(dev, nullptr);
+            }
+        }
+        if (out_backend == nullptr) {
+            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            require(dev != nullptr, "CPU ggml backend unavailable for MTP output projection");
+            out_backend = ggml_backend_dev_init(dev, nullptr);
+            require(out_backend != nullptr, "could not initialize CPU ggml backend for MTP");
+        }
         if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
             out_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
@@ -328,6 +346,13 @@ private:
     ggml_tensor * out_bias = nullptr;
     int64_t out_rows = 0;
     int out_threads = 0;
+    std::vector<uint8_t> out_graph_meta;
+    ggml_context * out_graph_ctx = nullptr;
+    ggml_cgraph * out_graph = nullptr;
+    ggml_tensor * out_input = nullptr;
+    ggml_tensor * out_logits = nullptr;
+    int out_graph_count = 0;
+    std::vector<float> out_flat;
 };
 
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
@@ -587,22 +612,17 @@ public:
             return;
         }
         if (embeddings_enabled && count > 1) {
-            capture_projected_hidden = false;
-            llama_set_embeddings(ctx.get(), false);
-            const int intermediate = count - 1;
-            for (int start = 0; start < intermediate; start += batch_size) {
+            for (int start = 0; start < count; start += batch_size) {
+                const int length = std::min(batch_size, count - start);
+                const bool is_last_chunk = (start + length == count);
+                capture_projected_hidden = is_last_chunk && use_projected_hidden;
+                llama_set_embeddings(ctx.get(), is_last_chunk && !use_projected_hidden);
                 llama_batch_ext_clear(batch.get());
-                const int length = std::min(batch_size, intermediate - start);
                 for (int i = 0; i < length; ++i) {
                     attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
                 }
                 evaluate(length - 1);
             }
-            capture_projected_hidden = use_projected_hidden;
-            llama_set_embeddings(ctx.get(), !use_projected_hidden);
-            llama_batch_ext_clear(batch.get());
-            attach(llama_batch_ext_add_token(batch.get(), 0, tokens[count - 1]));
-            evaluate(0);
             return;
         }
         for (int start = 0; start < count; start += batch_size) {
@@ -708,12 +728,12 @@ public:
     void prefill_latents(const std::vector<std::vector<float>> & states, bool final_batch, bool return_hidden = true) {
         const int count = static_cast<int>(states.size());
         require(count > 0, "empty latent prefill batch");
-        const int intermediate = count - static_cast<int>(final_batch);
-        capture_projected_hidden = false;
-        llama_set_embeddings(ctx.get(), false);
-        for (int start = 0; start < intermediate; start += batch_size) {
+        for (int start = 0; start < count; start += batch_size) {
+            const int length = std::min(batch_size, count - start);
+            const bool is_last_chunk = final_batch && (start + length == count);
+            capture_projected_hidden = is_last_chunk && use_projected_hidden && return_hidden;
+            llama_set_embeddings(ctx.get(), is_last_chunk && return_hidden && !use_projected_hidden);
             llama_batch_ext_clear(batch.get());
-            const int length = std::min(batch_size, intermediate - start);
             for (int i = 0; i < length; ++i) {
                 const auto & state = states[start + i];
                 require(static_cast<int>(state.size()) == width, "latent width mismatch");
@@ -724,9 +744,6 @@ public:
         embeddings_enabled = return_hidden;
         capture_projected_hidden = use_projected_hidden && return_hidden;
         llama_set_embeddings(ctx.get(), return_hidden && !use_projected_hidden);
-        if (final_batch) {
-            step(states.back());
-        }
     }
 
     std::vector<float> hidden(int output_index = -1) {
@@ -2243,6 +2260,7 @@ public:
         : manifest(std::move(config)), weights(fs::u8path(manifest.at("source").at("path").get<std::string>()),
                                                   manifest.at("format") == portable_format),
           model(load_checked(options)) {
+        weights.prefer_gpu_projection = options.gpu;
         const auto & version = manifest.at("format");
         if (version == hiergen_format || version == portable_format ||
             version == retrofit_format || version == retrofit_pooling_format ||
@@ -2958,7 +2976,8 @@ static llama_split_mode split_mode_argument(const char * value) {
     const std::string mode(value);
     if (mode == "none") return LLAMA_SPLIT_MODE_NONE;
     if (mode == "layer") return LLAMA_SPLIT_MODE_LAYER;
-    throw std::runtime_error("invalid split mode (use none or layer)");
+    if (mode == "row") return LLAMA_SPLIT_MODE_ROW;
+    throw std::runtime_error("invalid split mode (use none, layer, or row)");
 }
 
 static std::vector<float> tensor_split_argument(const char * value) {
