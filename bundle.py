@@ -11,6 +11,8 @@ MAGIC=b"PHOTON1\n"
 ALIGNMENT=4096
 HEADER_LIMIT=128*1024
 PARTS=("base.gguf","hierarchy.gguf")
+RECEIPT_NAME=".photon-cache-receipt.json"
+SAMPLE_BYTES=1024*1024
 
 
 def aligned(offset):
@@ -19,6 +21,78 @@ def aligned(offset):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def sampled_fingerprint(path,size):
+    """Hash up to four 1 MiB slices (start, 33%, 66%, end) for O(1) warm-cache checks."""
+    digest=hashlib.sha256()
+    with path.open("rb") as stream:
+        if size<=4*SAMPLE_BYTES:
+            while data:=stream.read(SAMPLE_BYTES):
+                digest.update(data)
+            return digest.hexdigest()
+        span=size-SAMPLE_BYTES
+        for frac in (0.0,1.0/3.0,2.0/3.0,1.0):
+            offset=max(0,min(span,int(frac*span)))
+            stream.seek(offset)
+            data=stream.read(SAMPLE_BYTES)
+            if len(data)!=SAMPLE_BYTES:
+                raise ValueError("truncated cached PHOTON payload")
+            digest.update(data)
+    return digest.hexdigest()
+
+
+def _build_receipt(folder,entries):
+    receipt={"version":1,"entries":{}}
+    for entry in entries:
+        path=folder/entry["name"]
+        st=path.stat()
+        receipt["entries"][entry["name"]]={
+            "size":entry["size"],
+            "mtime_ns":st.st_mtime_ns,
+            "ino":st.st_ino,
+            "sha256":entry["sha256"],
+            "sampled_sha256":sampled_fingerprint(path,entry["size"]),
+        }
+    return receipt
+
+
+def _write_receipt(folder,entries):
+    receipt=_build_receipt(folder,entries)
+    tmp=folder/(RECEIPT_NAME+".tmp")
+    tmp.write_text(json.dumps(receipt,separators=(",",":")),encoding="utf-8")
+    os.replace(tmp,folder/RECEIPT_NAME)
+
+
+def _fast_verify_cached(folder,entries):
+    receipt_path=folder/RECEIPT_NAME
+    if not receipt_path.is_file():
+        return False
+    try:
+        receipt=json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError,ValueError):
+        return False
+    if not isinstance(receipt,dict) or receipt.get("version")!=1:
+        return False
+    rec_entries=receipt.get("entries")
+    if not isinstance(rec_entries,dict):
+        return False
+    for entry in entries:
+        rec=rec_entries.get(entry["name"])
+        if not isinstance(rec,dict):
+            return False
+        path=folder/entry["name"]
+        st=path.stat()
+        if st.st_size!=entry["size"]:
+            raise ValueError(f"cached PHOTON payload fingerprint mismatch: {path.name}")
+        if (rec.get("size")!=entry["size"]
+                or rec.get("sha256")!=entry["sha256"]
+                or rec.get("mtime_ns")!=st.st_mtime_ns
+                or rec.get("ino")!=st.st_ino):
+            return False
+        if sampled_fingerprint(path,entry["size"])!=rec.get("sampled_sha256"):
+            raise ValueError(f"cached PHOTON payload fingerprint mismatch: {path.name}")
+    return True
 
 
 def copy_verified(source,destination,length,expected):
@@ -121,7 +195,7 @@ def inspect(stream):
     return header,start,sha(raw)
 
 
-def resolve(bundle,cache):
+def resolve(bundle,cache,*,verify_cache=False):
     from converter import digest
     if bundle.suffix.lower()!=".photon":
         raise ValueError("runtime input must be a .photon file")
@@ -137,6 +211,7 @@ def resolve(bundle,cache):
                     stream.seek(start+entry["offset"])
                     with (new/entry["name"]).open("xb") as output:
                         copy_verified(stream,output,entry["size"],entry["sha256"])
+                _write_receipt(new,header["entries"])
                 try:
                     new.rename(folder)
                 except OSError:
@@ -144,10 +219,16 @@ def resolve(bundle,cache):
                         raise
                 else:
                     return runtime_config(header,folder)
+        if not verify_cache and _fast_verify_cached(folder,header["entries"]):
+            return runtime_config(header,folder)
         for entry in header["entries"]:
             path=folder/entry["name"]
             if path.stat().st_size!=entry["size"] or digest(path)!=entry["sha256"]:
                 raise ValueError(f"cached PHOTON payload fingerprint mismatch: {path.name}")
+        try:
+            _write_receipt(folder,header["entries"])
+        except OSError:
+            pass
     return runtime_config(header,folder)
 
 

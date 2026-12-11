@@ -172,9 +172,11 @@ def chat_command(argv):
     parser.add_argument("--header-first", action="store_true",
                         help="Prefill eligible chat role tokens before the learned HierGen prefix")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
+    parser.add_argument("--verify-cache",action="store_true",
+                        help="Recompute full SHA-256 digests of cached payloads on startup")
     args=parser.parse_args(argv)
     require_gpu(parser,args)
-    config=resolve(args.bundle,args.bundle_cache)
+    config=resolve(args.bundle,args.bundle_cache,verify_cache=args.verify_cache)
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
          gpu_arguments(args), header_first=args.header_first)
