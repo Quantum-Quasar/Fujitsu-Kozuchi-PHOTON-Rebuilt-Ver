@@ -9,14 +9,20 @@ from calibration_data import TorchBackendUnavailable, examples, tokenize, write_
 
 
 class Hierarchy(nn.Module):
-    def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None):
+    def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None,
+                 salience_heads=1,nonlinear_mlp=False):
         super().__init__()
+        if not (1<=salience_heads<=8 and width%salience_heads==0):
+            raise ValueError("invalid salience_heads")
         self.width,self.chunk,self.prefix=width,chunk,prefix
+        self.salience_heads=salience_heads
+        self.nonlinear_mlp=nonlinear_mlp
         self.mtp_steps=mtp_steps
         self.mtp_rank=mtp_rank or rank
         self.register_buffer("scale",torch.tensor(scale))
         self.chunk_weights=nn.Parameter(torch.linspace(-.5,.5,chunk))
-        self.salience=nn.Parameter(torch.zeros(width))
+        sal_shape=(width,) if salience_heads==1 else (salience_heads,width)
+        self.salience=nn.Parameter(torch.zeros(sal_shape))
         self.chunk_down=nn.Linear(4*width,rank,bias=False)
         self.chunk_up=nn.Linear(rank,width,bias=False)
         self.converter_down=nn.Linear(width,rank,bias=False)
@@ -37,17 +43,36 @@ class Hierarchy(nn.Module):
 
     def summarize(self,chunks,partial):
         chunks=chunks.float()
-        logits=self.chunk_weights+chunks@self.salience/(self.scale*self.width**.5)
-        if partial:
-            logits=logits.clone()
-            logits[0,:self.chunk-partial]=-torch.inf
-        mean=(logits.softmax(-1).unsqueeze(-1)*chunks).sum(-2)
+        if self.salience_heads==1:
+            logits=self.chunk_weights+chunks@self.salience/(self.scale*self.width**.5)
+            if partial:
+                logits=logits.clone()
+                logits[0,:self.chunk-partial]=-torch.inf
+            mean=(logits.softmax(-1).unsqueeze(-1)*chunks).sum(-2)
+        else:
+            # Multi-head split-pooling: each head scores tokens and pools its own embedding slice.
+            h=self.salience_heads
+            slice_w=self.width//h
+            scores=torch.einsum("ncd,hd->nhc",chunks,self.salience)/(self.scale*self.width**.5)
+            logits=self.chunk_weights[None,None,:]+scores
+            if partial:
+                logits=logits.clone()
+                logits[0,:,:self.chunk-partial]=-torch.inf
+            weights=logits.softmax(-1)
+            sliced=chunks.reshape(chunks.shape[0],self.chunk,h,slice_w)
+            mean=torch.einsum("nhc,nchs->nhs",weights,sliced).reshape(chunks.shape[0],self.width)
         pooled=chunks.reshape(-1,4,self.chunk//4,self.width).mean(-2).flatten(-2)
-        return self.scale*self.unit(mean+self.chunk_up(self.chunk_down(pooled)))
+        hidden=self.chunk_down(pooled)
+        if self.nonlinear_mlp:
+            hidden=F.silu(hidden)
+        return self.scale*self.unit(mean+self.chunk_up(hidden))
 
     def condition(self,parent):
         parent=self.unit(parent)
-        correction=self.converter_up(self.converter_down(parent)).reshape(self.prefix,self.width)
+        hidden=self.converter_down(parent)
+        if self.nonlinear_mlp:
+            hidden=F.silu(hidden)
+        correction=self.converter_up(hidden).reshape(self.prefix,self.width)
         return self.scale*(parent.unsqueeze(0)*self.converter_gate+correction+self.converter_bias)
 
     def predict_mtp(self,hidden,token_emb):
@@ -290,6 +315,8 @@ def export(module,path,source,config,audit):
 def train(args,source,source_sha,path):
     mtp_steps=getattr(args,"mtp_steps",0)
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
+    salience_heads=getattr(args,"salience_heads",1)
+    nonlinear_mlp=bool(getattr(args,"nonlinear_mlp",False))
     names=("chunk_size","prefix_tokens","rank","prompt_tail_tokens","training_steps")
     config=dict(zip(names,(args.chunk,args.prefix,args.rank,args.tail,args.steps),strict=True))
     if not (4<=args.chunk<=2048 and args.chunk%4==0 and 2<=args.prefix<=32 and
@@ -299,6 +326,10 @@ def train(args,source,source_sha,path):
     if mtp_steps>0:
         config["mtp_steps"]=mtp_steps
         config["mtp_rank"]=mtp_rank
+    if salience_heads>1:
+        config["salience_heads"]=salience_heads
+    if nonlinear_mlp:
+        config["nonlinear_mlp"]=1
     torch.set_num_threads(min(4,torch.get_num_threads()))
     torch.manual_seed(42)
     train_raw,eval_raw=examples(args.train),examples(args.validation)
@@ -318,7 +349,8 @@ def train(args,source,source_sha,path):
     scale=embeddings[indices].float().square().mean().sqrt().item()
     if not np.isfinite(scale) or scale<=0:raise ValueError("invalid input embedding scale")
     hierarchy=Hierarchy(embeddings.shape[1],args.chunk,args.prefix,args.rank,scale,
-                        mtp_steps=mtp_steps,mtp_rank=mtp_rank).to(device)
+                        mtp_steps=mtp_steps,mtp_rank=mtp_rank,
+                        salience_heads=salience_heads,nonlinear_mlp=nonlinear_mlp).to(device)
     before=evaluate(model,hierarchy,validation,args.tail,device)
     if not np.isfinite(before):raise ValueError("non-finite held-out calibration metric")
     best_nll,best_gain=before,1.0

@@ -76,8 +76,12 @@ public:
         converter_up = read("photon.converter_up", rank, prefix * width);
         converter_gate = read("photon.converter_gate", width, prefix);
         converter_bias = read("photon.converter_bias", width, prefix);
+        nonlinear_mlp = optional_uint_value("photon.nonlinear_mlp", 0) != 0;
+        salience_heads = static_cast<int>(optional_uint_value("photon.salience_heads", 1));
+        require(salience_heads >= 1 && salience_heads <= 8 && width % salience_heads == 0,
+                "invalid learned PHOTON salience head count");
         if (gguf_find_tensor(header.get(), "photon.salience") >= 0) {
-            salience = read("photon.salience", width);
+            salience = read("photon.salience", width, salience_heads);
         }
         mtp_steps = static_cast<int>(optional_uint_value("photon.mtp_steps", 0));
         mtp_rank = static_cast<int>(optional_uint_value("photon.mtp_rank", static_cast<uint32_t>(rank)));
@@ -104,9 +108,7 @@ public:
         const int group_size = chunk / groups;
         std::vector<float> pooled(groups * width, 0.0f);
         std::vector<std::vector<float>> rows;
-        std::vector<float> logits;
         rows.reserve(count);
-        logits.reserve(count);
         for (int i = 0; i < count; ++i) {
             // block_predictions() trains the chunker on Inkling2LoopNormedEmbedding outputs.
             rows.push_back(weights.normalized_embedding(tokens[i]));
@@ -115,31 +117,56 @@ public:
             for (int j = 0; j < width; ++j) {
                 group[j] += row[j] / group_size;
             }
-            const float score = salience.empty() ? 0.0f :
-                std::inner_product(salience.begin(), salience.end(), row.begin(), 0.0f) /
-                    (scale * std::sqrt(static_cast<float>(width)));
-            logits.push_back(std::log(std::max(chunk_weights[pad + i], 1.0e-20f)) + score);
         }
-        const float maximum = *std::max_element(logits.begin(), logits.end());
         std::vector<float> mean(width, 0.0f);
-        float sum = 0.0f;
-        for (int i = 0; i < count; ++i) {
-            const float weight = std::exp(logits[i] - maximum);
-            sum += weight;
-            for (int j = 0; j < width; ++j) {
-                mean[j] += rows[i][j] * weight;
+        const int heads = salience.empty() ? 1 : salience_heads;
+        const int slice = width / heads;
+        const float sal_scale = scale * std::sqrt(static_cast<float>(width));
+        std::vector<float> logits(count);
+        for (int h = 0; h < heads; ++h) {
+            for (int i = 0; i < count; ++i) {
+                const float score = salience.empty() ? 0.0f :
+                    std::inner_product(salience.begin() + static_cast<size_t>(h) * width,
+                                       salience.begin() + static_cast<size_t>(h + 1) * width,
+                                       rows[i].begin(), 0.0f) / sal_scale;
+                logits[i] = std::log(std::max(chunk_weights[pad + i], 1.0e-20f)) + score;
+            }
+            const float maximum = *std::max_element(logits.begin(), logits.end());
+            float sum = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                const float weight = std::exp(logits[i] - maximum);
+                sum += weight;
+                for (int j = h * slice; j < (h + 1) * slice; ++j) {
+                    mean[j] += rows[i][j] * weight;
+                }
+            }
+            const float inv_sum = 1.0f / sum;
+            for (int j = h * slice; j < (h + 1) * slice; ++j) {
+                mean[j] *= inv_sum;
             }
         }
-        const auto delta = multiply(chunk_up, multiply(chunk_down, pooled));
+        auto hidden = multiply(chunk_down, pooled);
+        if (nonlinear_mlp) {
+            for (float & v : hidden) {
+                v = silu(v);
+            }
+        }
+        const auto delta = multiply(chunk_up, hidden);
         for (int i = 0; i < width; ++i) {
-            mean[i] = mean[i] / sum + delta[i];
+            mean[i] += delta[i];
         }
         return normalize(std::move(mean), scale);
     }
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
-        const auto expanded = multiply(converter_up, multiply(converter_down, parent));
+        auto hidden = multiply(converter_down, parent);
+        if (nonlinear_mlp) {
+            for (float & v : hidden) {
+                v = silu(v);
+            }
+        }
+        const auto expanded = multiply(converter_up, hidden);
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
@@ -223,6 +250,8 @@ private:
     static constexpr int groups = 4;
     int width;
     int rank = 0;
+    int salience_heads = 1;
+    bool nonlinear_mlp = false;
     float scale = 0.0f;
     std::vector<float> chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
