@@ -76,8 +76,12 @@ public:
         converter_up = read("photon.converter_up", rank, prefix * width);
         converter_gate = read("photon.converter_gate", width, prefix);
         converter_bias = read("photon.converter_bias", width, prefix);
+        nonlinear_mlp = optional_uint_value("photon.nonlinear_mlp", 0) != 0;
+        salience_heads = static_cast<int>(optional_uint_value("photon.salience_heads", 1));
+        require(salience_heads >= 1 && salience_heads <= 8 && width % salience_heads == 0,
+                "invalid learned PHOTON salience head count");
         if (gguf_find_tensor(header.get(), "photon.salience") >= 0) {
-            salience = read("photon.salience", width);
+            salience = read("photon.salience", width, salience_heads);
         }
         mtp_steps = static_cast<int>(optional_uint_value("photon.mtp_steps", 0));
         mtp_rank = static_cast<int>(optional_uint_value("photon.mtp_rank", static_cast<uint32_t>(rank)));
@@ -96,50 +100,80 @@ public:
                     std::abs(std::accumulate(chunk_weights.begin(), chunk_weights.end(), 0.0) - 1.0) < 1e-4 &&
                     std::all_of(chunk_weights.begin(), chunk_weights.end(), [](float value) { return value >= 0; }),
                 "invalid learned PHOTON chunk normalization");
+        log_chunk_weights.resize(chunk_weights.size());
+        for (size_t i = 0; i < chunk_weights.size(); ++i) {
+            log_chunk_weights[i] = std::log(std::max(chunk_weights[i], 1.0e-20f));
+        }
+        salience_scale = scale * std::sqrt(static_cast<float>(width));
+        const auto any_nz = [](const std::vector<float> & v) {
+            return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
+        };
+        learned_converter = any_nz(chunk_down) || any_nz(chunk_up) ||
+                            any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
     }
 
     std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
         require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
         const int pad = chunk - count;
         const int group_size = chunk / groups;
-        std::vector<float> pooled(groups * width, 0.0f);
-        std::vector<std::vector<float>> rows;
-        std::vector<float> logits;
-        rows.reserve(count);
-        logits.reserve(count);
+        std::vector<float> pooled(static_cast<size_t>(groups) * width, 0.0f);
+        std::vector<float> flat_rows(static_cast<size_t>(count) * width);
         for (int i = 0; i < count; ++i) {
-            // block_predictions() trains the chunker on Inkling2LoopNormedEmbedding outputs.
-            rows.push_back(weights.normalized_embedding(tokens[i]));
-            const auto & row = rows.back();
-            float * group = pooled.data() + ((pad + i) / group_size) * width;
+            float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+            weights.normalized_embedding_into(tokens[i], row);
+            float * group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
             for (int j = 0; j < width; ++j) {
                 group[j] += row[j] / group_size;
             }
-            const float score = salience.empty() ? 0.0f :
-                std::inner_product(salience.begin(), salience.end(), row.begin(), 0.0f) /
-                    (scale * std::sqrt(static_cast<float>(width)));
-            logits.push_back(std::log(std::max(chunk_weights[pad + i], 1.0e-20f)) + score);
         }
-        const float maximum = *std::max_element(logits.begin(), logits.end());
-        std::vector<float> mean(width, 0.0f);
-        float sum = 0.0f;
-        for (int i = 0; i < count; ++i) {
-            const float weight = std::exp(logits[i] - maximum);
-            sum += weight;
-            for (int j = 0; j < width; ++j) {
-                mean[j] += rows[i][j] * weight;
+        const bool has_salience = !salience.empty();
+        const int heads = has_salience ? salience_heads : 1;
+        const int slice = width / heads;
+        std::vector<float> logits(count), mean(width, 0.0f);
+        for (int h = 0; h < heads; ++h) {
+            const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
+            float maximum = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < count; ++i) {
+                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+                const float dot = sal ? std::inner_product(sal, sal + width, row, 0.0f) : 0.0f;
+                logits[i] = log_chunk_weights[pad + i] + dot / salience_scale;
+                maximum = std::max(maximum, logits[i]);
+            }
+            float sum = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                const float weight = std::exp(logits[i] - maximum);
+                sum += weight;
+                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+                for (int j = h * slice; j < (h + 1) * slice; ++j) {
+                    mean[j] += row[j] * weight;
+                }
+            }
+            for (int j = h * slice; j < (h + 1) * slice; ++j) {
+                mean[j] /= sum;
             }
         }
-        const auto delta = multiply(chunk_up, multiply(chunk_down, pooled));
+        auto hidden = multiply(chunk_down, pooled);
+        if (nonlinear_mlp) {
+            for (float & v : hidden) {
+                v = silu(v);
+            }
+        }
+        const auto delta = multiply(chunk_up, hidden);
         for (int i = 0; i < width; ++i) {
-            mean[i] = mean[i] / sum + delta[i];
+            mean[i] += delta[i];
         }
         return normalize(std::move(mean), scale);
     }
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
-        const auto expanded = multiply(converter_up, multiply(converter_down, parent));
+        auto hidden = multiply(converter_down, parent);
+        if (nonlinear_mlp) {
+            for (float & v : hidden) {
+                v = silu(v);
+            }
+        }
+        const auto expanded = multiply(converter_up, hidden);
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
@@ -151,11 +185,7 @@ public:
     }
 
     bool has_learned_converter() const {
-        const auto any_nz = [](const std::vector<float> & v) {
-            return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
-        };
-        return any_nz(chunk_down) || any_nz(chunk_up) ||
-               any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
+        return learned_converter;
     }
 
     bool has_mtp() const {
@@ -223,8 +253,12 @@ private:
     static constexpr int groups = 4;
     int width;
     int rank = 0;
+    int salience_heads = 1;
+    bool nonlinear_mlp = false;
     float scale = 0.0f;
-    std::vector<float> chunk_weights, chunk_down, chunk_up, salience;
+    float salience_scale = 1.0f;
+    bool learned_converter = false;
+    std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
 };
@@ -488,8 +522,22 @@ static std::vector<double> softmax_top_p(const std::vector<float> & logits, floa
         p *= inv_sum;
     }
     if (top_p < 1.0f) {
-        std::vector<size_t> order(probs.size());
-        std::iota(order.begin(), order.end(), 0);
+        // Filter negligible tail entries before sorting to avoid O(V log V) sort
+        // on large vocabularies; fall back to full sort only if mass is insufficient.
+        const double threshold = std::exp(-18.0) * inv_sum;
+        std::vector<size_t> order;
+        order.reserve(256);
+        double filtered_mass = 0.0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            if (probs[i] >= threshold) {
+                order.push_back(i);
+                filtered_mass += probs[i];
+            }
+        }
+        if (filtered_mass < static_cast<double>(top_p)) {
+            order.resize(probs.size());
+            std::iota(order.begin(), order.end(), 0);
+        }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             return probs[a] > probs[b];
         });
@@ -502,13 +550,13 @@ static std::vector<double> softmax_top_p(const std::vector<float> & logits, floa
                 break;
             }
         }
-        for (size_t i = cutoff; i < order.size(); ++i) {
-            probs[order[i]] = 0.0;
-        }
+        std::vector<double> filtered(probs.size(), 0.0);
         const double inv_kept = 1.0 / kept_sum;
         for (size_t i = 0; i < cutoff; ++i) {
-            probs[order[i]] *= inv_kept;
+            const size_t idx = order[i];
+            filtered[idx] = probs[idx] * inv_kept;
         }
+        probs.swap(filtered);
     }
     return probs;
 }
@@ -557,7 +605,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     const TokenObserver & observe, ResponseStarts starts,
                     const std::vector<llama_token> * teacher = nullptr,
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
-                    bool header_first = false, int inkling_header_begin = -1) {
+                    bool header_first = false, int inkling_header_begin = -1,
+                    bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
+                    bool fast_prefill = false) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -577,7 +627,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int transition_tail = complete == 0 && tail + budget >= chunk ? hierarchy.prompt_tail : 0;
     const int rolling_tail = tools.empty() ? hierarchy.prompt_tail : 0;
     // Both sessions request only the last output row, including during batched prefill.
-    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk), threads, true, 1);
+    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk),
+                   threads, true, 1, 0, compact_kv);
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
@@ -586,7 +637,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const bool use_mtp = hierarchy.has_mtp() && !teacher && (sampler == nullptr || sampling.temperature > 0.0f);
     Session local(model, bound, threads, use_mtp,
                   use_mtp ? static_cast<uint32_t>(hierarchy.mtp_steps + 1) : 1,
-                  use_mtp ? hierarchy.mtp_steps : 0);
+                  use_mtp ? hierarchy.mtp_steps : 0, compact_kv);
+    coarse.fast_prefill = local.fast_prefill = fast_prefill;
     const auto before_prefill = Clock::now();
     ResponsePrefix response(std::move(starts));
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
@@ -594,15 +646,25 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const auto user_header = recall.user_header_range();
     const int user_hdr_begin = user_header.first;
     const int user_hdr_end = user_header.second;
-    const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
+    const bool use_latent_prefix = hierarchy.has_learned_converter() ||
+                                   (teacher && allow_experimental_teacher_prefix);
     int archived = archive;
     int copied = 0;
+    size_t teacher_latent_rows_peak = 0;
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
+    int cached_tools_len = 0;
     const auto apply_parent = [&](bool rollover) {
-        local.reset();
-        if (!tools.empty()) {
-            local.append(tools.data(), tools.size());
+        // Preserve static tools KV prefix across chunk rollovers instead of wiping & re-prefilling.
+        if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
+            // Static tools prefix [0, cached_tools_len) remains warm in KV cache.
+        } else {
+            local.reset();
+            cached_tools_len = 0;
+            if (!tools.empty()) {
+                local.append(tools.data(), tools.size());
+                cached_tools_len = static_cast<int>(tools.size());
+            }
         }
         const int hdr_stop = std::min(user_hdr_end, archived);
         const bool has_header = hdr_stop > user_hdr_begin;
@@ -629,6 +691,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     }
                 }
                 local.prefill_latents(prefix_latents, true, use_mtp);
+                if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, prefix_latents.size());
             }
         }
         if (!turn.prefix.empty()) {
@@ -909,7 +972,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
             {"global_positions", coarse.position}, {"max_local_positions", local_peak},
             {"copied_archive_tokens", copied}, {"tool_context_tokens", tools.size()},
-            {"active_turn_tokens", turn.prefix.size()}};
+            {"active_turn_tokens", turn.prefix.size()}, {"kv_type", compact_kv ? "q8_0" : "f16"}};
     if (use_mtp) {
         result["mtp_drafted"] = mtp_drafted;
         result["mtp_accepted"] = mtp_accepted;
@@ -921,6 +984,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["header_first_rebuilds"] = header_first_rebuilds;
         result["header_first_ids"] = header_first_ids;
     }
-    if (teacher) result["teacher_nll"] = teacher_nll;
+    if (teacher) {
+        result["teacher_nll"] = teacher_nll;
+        result["teacher_latent_rows_peak"] = teacher_latent_rows_peak;
+    }
     return result;
 }

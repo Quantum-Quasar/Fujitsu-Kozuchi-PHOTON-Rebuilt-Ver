@@ -567,3 +567,29 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_native_forced_targets_respect_serving_prefix_policy(tmp_path):
+    """A gate-only sidecar can activate teacher latents but not serving latents."""
+    source, sidecar = tmp_path / "base.gguf", tmp_path / "gate-only.gguf"
+    width, _ = make_synthetic_model(source)
+    make_sidecar(source, sidecar, width=width)
+    description = {"weights": str(sidecar), "source_sha256": digest(source),
+                   "chunk_size": 8, "prompt_tail_tokens": 4, "prefix_tokens": 2,
+                   "rank": 4, "training_steps": 1, "retrieval_tokens": 4}
+    row = {"ids": [1] + [100, 101, 102, 103] * 7, "prompt_tokens": 25}
+    requests = [{"hierarchy": description, "examples": [row], "teacher_prefix_policy": policy}
+                for policy in ("experimental", "serving", "typo")]
+    reply = subprocess.run([str(DEFAULT_WORKER), "calibrate-portable", str(source), "1", "cpu"],
+                           input="".join(json.dumps(item) + "\n" for item in requests),
+                           capture_output=True, text=True, timeout=30, check=True)
+    experimental, serving, unsupported = map(json.loads, reply.stdout.splitlines())
+    assert experimental["teacher_prefix_policy"] == "experimental"
+    assert serving["teacher_prefix_policy"] == "serving"
+    assert experimental["teacher_latent_rows_peak"] == 2
+    assert serving["teacher_latent_rows_peak"] == 0
+    assert not experimental["serving_latent_prefix_eligible"]
+    assert not serving["serving_latent_prefix_eligible"]
+    assert experimental["tokens"] == serving["tokens"] == 4
+    assert experimental["nll"] != serving["nll"]
+    assert "must be experimental or serving" in unsupported["error"]

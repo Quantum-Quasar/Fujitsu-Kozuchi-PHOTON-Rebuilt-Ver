@@ -9,14 +9,20 @@ from calibration_data import TorchBackendUnavailable, examples, tokenize, write_
 
 
 class Hierarchy(nn.Module):
-    def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None):
+    def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None,
+                 salience_heads=1,nonlinear_mlp=False):
         super().__init__()
+        if not (1<=salience_heads<=8 and width%salience_heads==0):
+            raise ValueError("invalid salience_heads")
         self.width,self.chunk,self.prefix=width,chunk,prefix
+        self.salience_heads=salience_heads
+        self.nonlinear_mlp=nonlinear_mlp
         self.mtp_steps=mtp_steps
         self.mtp_rank=mtp_rank or rank
         self.register_buffer("scale",torch.tensor(scale))
         self.chunk_weights=nn.Parameter(torch.linspace(-.5,.5,chunk))
-        self.salience=nn.Parameter(torch.zeros(width))
+        sal_shape=(width,) if salience_heads==1 else (salience_heads,width)
+        self.salience=nn.Parameter(torch.zeros(sal_shape))
         self.chunk_down=nn.Linear(4*width,rank,bias=False)
         self.chunk_up=nn.Linear(rank,width,bias=False)
         self.converter_down=nn.Linear(width,rank,bias=False)
@@ -37,17 +43,36 @@ class Hierarchy(nn.Module):
 
     def summarize(self,chunks,partial):
         chunks=chunks.float()
-        logits=self.chunk_weights+chunks@self.salience/(self.scale*self.width**.5)
-        if partial:
-            logits=logits.clone()
-            logits[0,:self.chunk-partial]=-torch.inf
-        mean=(logits.softmax(-1).unsqueeze(-1)*chunks).sum(-2)
+        if self.salience_heads==1:
+            logits=self.chunk_weights+chunks@self.salience/(self.scale*self.width**.5)
+            if partial:
+                logits=logits.clone()
+                logits[0,:self.chunk-partial]=-torch.inf
+            mean=(logits.softmax(-1).unsqueeze(-1)*chunks).sum(-2)
+        else:
+            # Multi-head split-pooling: each head scores tokens and pools its own embedding slice.
+            h=self.salience_heads
+            slice_w=self.width//h
+            scores=torch.einsum("ncd,hd->nhc",chunks,self.salience)/(self.scale*self.width**.5)
+            logits=self.chunk_weights[None,None,:]+scores
+            if partial:
+                logits=logits.clone()
+                logits[0,:,:self.chunk-partial]=-torch.inf
+            weights=logits.softmax(-1)
+            sliced=chunks.reshape(chunks.shape[0],self.chunk,h,slice_w)
+            mean=torch.einsum("nhc,nchs->nhs",weights,sliced).reshape(chunks.shape[0],self.width)
         pooled=chunks.reshape(-1,4,self.chunk//4,self.width).mean(-2).flatten(-2)
-        return self.scale*self.unit(mean+self.chunk_up(self.chunk_down(pooled)))
+        hidden=self.chunk_down(pooled)
+        if self.nonlinear_mlp:
+            hidden=F.silu(hidden)
+        return self.scale*self.unit(mean+self.chunk_up(hidden))
 
     def condition(self,parent):
         parent=self.unit(parent)
-        correction=self.converter_up(self.converter_down(parent)).reshape(self.prefix,self.width)
+        hidden=self.converter_down(parent)
+        if self.nonlinear_mlp:
+            hidden=F.silu(hidden)
+        correction=self.converter_up(hidden).reshape(self.prefix,self.width)
         return self.scale*(parent.unsqueeze(0)*self.converter_gate+correction+self.converter_bias)
 
     def predict_mtp(self,hidden,token_emb):
@@ -193,14 +218,41 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
             torch.cat(tid_list),torch.cat(mask_list))
 
 
-def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask):
+def cache_mtp_teacher_logits(model,target_h,mask,max_cache_bytes=256<<20):
+    """Precompute frozen teacher output logits once if they fit within max_cache_bytes."""
+    head=model.get_output_embeddings()
+    vocab=head.weight.shape[0] if head is not None else model.get_input_embeddings().weight.shape[0]
+    n_rows,k,_=target_h.shape
+    needed=n_rows*k*vocab*2
+    if needed>max_cache_bytes:
+        return None
+    cached=torch.empty((n_rows,k,vocab),dtype=torch.float16,device="cpu")
+    with torch.no_grad():
+        for start in range(0,n_rows,32):
+            end=min(n_rows,start+32)
+            sub_mask=mask[start:end].reshape(-1)
+            if not sub_mask.any():
+                continue
+            flat_h=target_h[start:end].reshape(-1,target_h.shape[-1])[sub_mask]
+            proj=project_output_logits(model,flat_h).clamp(-65000,65000).to("cpu",dtype=torch.float16)
+            buf=torch.zeros((end-start)*k,vocab,dtype=torch.float16,device="cpu")
+            buf[sub_mask.cpu()]=proj
+            cached[start:end]=buf.reshape(end-start,k,vocab)
+    return cached
+
+
+def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None):
     draft_h=hierarchy.predict_mtp(h,e)
     # The output head acts independently on each row. Select valid states
     # before projection to avoid materializing vocabulary-sized padded rows.
     valid=mask.reshape(-1)
     d_flat=project_output_logits(model,draft_h.reshape(-1,draft_h.shape[-1])[valid])
     with torch.no_grad():
-        t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
+        if cached_teacher is not None:
+            t_flat=cached_teacher.reshape(-1,cached_teacher.shape[-1])[valid.cpu()].to(
+                device=d_flat.device,dtype=torch.float32)
+        else:
+            t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
     kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
                 log_target=True,reduction="batchmean")
@@ -211,15 +263,17 @@ def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask):
     return kl+0.1*ce,acc
 
 
-def evaluate_mtp(model,hierarchy,samples,batch_size=64):
+def evaluate_mtp(model,hierarchy,samples,batch_size=64,cached_teacher=None):
     h,e,th,tid,mask=samples
     total_loss,total_acc,total_count=0.0,0.0,0
     with torch.no_grad():
         for start in range(0,len(h),batch_size):
             end=min(len(h),start+batch_size)
             weight=int(mask[start:end].sum().item())
+            t_slice=cached_teacher[start:end] if cached_teacher is not None else None
             loss,acc=mtp_batch_loss(model,hierarchy,h[start:end],e[start:end],
-                                    th[start:end],tid[start:end],mask[start:end])
+                                    th[start:end],tid[start:end],mask[start:end],
+                                    cached_teacher=t_slice)
             total_loss+=loss.item()*weight
             total_acc+=acc*weight
             total_count+=weight
@@ -229,7 +283,9 @@ def evaluate_mtp(model,hierarchy,samples,batch_size=64):
 def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
     train_samples=collect_mtp_samples(model,hierarchy,training,tail,device)
     val_samples=collect_mtp_samples(model,hierarchy,validation,tail,device)
-    initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples)
+    train_teacher=cache_mtp_teacher_logits(model,train_samples[2],train_samples[4])
+    val_teacher=cache_mtp_teacher_logits(model,val_samples[2],val_samples[4])
+    initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
     if not np.isfinite(initial_loss):
         raise ValueError("non-finite initial MTP validation loss")
     mtp_params=[hierarchy.mtp_down.weight,hierarchy.mtp_up.weight]
@@ -247,10 +303,13 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
         optimizer.zero_grad()
         if batch_size<len(h):
             indices=torch.randint(0,len(h),(batch_size,),device=device)
+            t_batch=train_teacher[indices.cpu()] if train_teacher is not None else None
             loss,_=mtp_batch_loss(model,hierarchy,h[indices],e[indices],
-                                  th[indices],tid[indices],mask[indices])
+                                  th[indices],tid[indices],mask[indices],
+                                  cached_teacher=t_batch)
         else:
-            loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask)
+            loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask,
+                                  cached_teacher=train_teacher)
         if not torch.isfinite(loss):
             raise ValueError("non-finite MTP calibration loss")
         loss.backward()
@@ -258,7 +317,7 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
         optimizer.step()
         scheduler.step()
         if (step+1)%eval_every==0 or step+1==mtp_steps_total:
-            val_loss,val_acc=evaluate_mtp(model,hierarchy,val_samples)
+            val_loss,val_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
             if np.isfinite(val_loss) and val_loss<best_loss:
                 best_loss,best_acc=val_loss,val_acc
                 best_weights={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()
@@ -290,6 +349,8 @@ def export(module,path,source,config,audit):
 def train(args,source,source_sha,path):
     mtp_steps=getattr(args,"mtp_steps",0)
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
+    salience_heads=getattr(args,"salience_heads",None) or 1
+    nonlinear_mlp=bool(getattr(args,"nonlinear_mlp",False))
     names=("chunk_size","prefix_tokens","rank","prompt_tail_tokens","training_steps")
     config=dict(zip(names,(args.chunk,args.prefix,args.rank,args.tail,args.steps),strict=True))
     if not (4<=args.chunk<=2048 and args.chunk%4==0 and 2<=args.prefix<=32 and
@@ -299,6 +360,10 @@ def train(args,source,source_sha,path):
     if mtp_steps>0:
         config["mtp_steps"]=mtp_steps
         config["mtp_rank"]=mtp_rank
+    if salience_heads>1:
+        config["salience_heads"]=salience_heads
+    if nonlinear_mlp:
+        config["nonlinear_mlp"]=1
     torch.set_num_threads(min(4,torch.get_num_threads()))
     torch.manual_seed(42)
     train_raw,eval_raw=examples(args.train),examples(args.validation)
@@ -318,7 +383,8 @@ def train(args,source,source_sha,path):
     scale=embeddings[indices].float().square().mean().sqrt().item()
     if not np.isfinite(scale) or scale<=0:raise ValueError("invalid input embedding scale")
     hierarchy=Hierarchy(embeddings.shape[1],args.chunk,args.prefix,args.rank,scale,
-                        mtp_steps=mtp_steps,mtp_rank=mtp_rank).to(device)
+                        mtp_steps=mtp_steps,mtp_rank=mtp_rank,
+                        salience_heads=salience_heads,nonlinear_mlp=nonlinear_mlp).to(device)
     before=evaluate(model,hierarchy,validation,args.tail,device)
     if not np.isfinite(before):raise ValueError("non-finite held-out calibration metric")
     best_nll,best_gain=before,1.0

@@ -9,9 +9,11 @@ PHOTON Rebuiltは、PHOTONの公開論文を参考にした独自実装です。
 
 PHOTON Rebuiltは、対応するGGUFテキストモデルを `.photon` に変換し、PHOTON HierGenでローカル推論を行うプロジェクトです。**Shino Engine** は、`.photon` を実行するランタイムです。元モデルの重み、階層追加重み、実行設定を一つのファイルに収録します。元の重みはバイト単位でそのまま格納します。
 
-## α1.4 (experimental prerelease)
+## α1.4.1 (experimental prerelease)
 
-[α1.4のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [更新履歴](CHANGELOG.md)
+[α1.4.1のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.1-alpha) · [更新履歴](CHANGELOG.md)
+
+α1.4.1はコミュニティのPR 8件を統合しました。CUDAの行分割は、別途パッチを適用したバックエンドでInkling2-miniをRTX 5090とRTX 3060に分けて基本動作を確認した試験機能です。標準CUDAビルドの既定動作は変わりません。[試験手順](experimental/cuda-row/README.md)を参照してください。速度・精度の向上は未検証です。
 
 次のオプションで、アーカイブ済みのユーザーロールヘッダを、学習済みHierGenの潜在行より先に局所デコーダへ渡せます。
 

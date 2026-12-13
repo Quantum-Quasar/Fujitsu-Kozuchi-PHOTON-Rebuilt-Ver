@@ -9,9 +9,11 @@ This is an unofficial implementation, not an official Fujitsu project.
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
-## α1.4 (experimental prerelease)
+## α1.4.1 (experimental prerelease)
 
-[α1.4 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4-alpha) · [Changelog](CHANGELOG.md)
+[α1.4.1 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.1-alpha) · [Changelog](CHANGELOG.md)
+
+α1.4.1 integrates eight community PRs. Experimental CUDA row splitting was smoke-tested with Inkling2-mini on an RTX 5090 and an RTX 3060 using a separately patched backend. Standard CUDA builds remain unchanged. See [the experiment instructions](experimental/cuda-row/README.md); no speed or accuracy gain is claimed.
 
 Opt in to placing the archived user role header before the learned HierGen prefix with:
 
@@ -172,6 +174,8 @@ If the hierarchy weights are stored separately, specify them with `--sidecar`.
 Keep all parts of a split GGUF in the same directory and select any part. The converter merges the tensors into the `.photon` bundle without requantizing them. Allow temporary space for an additional merged GGUF while converting.
 
 The converter checks the model's native token and latent input paths. For models with token-dependent layer inputs, it uses the backend's continuous latent path for the hierarchy and native token IDs for text. Matching hierarchy weights are verified by SHA-256. If no matching weights are available, the converter calibrates the sidecar with PyTorch or the native backend while keeping the base model fixed. For automatic backend selection use `--calibration-backend auto`. On a CUDA-enabled build, use `--calibration-device cuda` to run calibration on the GPU. Conversion ends after saving the bundle.
+
+Native calibration records a teacher-forced validation loss, not a serving-quality result. Inspect `latent_serving_status` in the sidecar audit: `raw_only` means no latent prefix was used and default serving is ineligible; `teacher_only_latents` means the teacher used latent rows that default serving would skip. Neither is evidence of a calibrated latent serving path. `serving_eligible_unverified` still needs a serving-mode holdout, and `unverified_worker` means the worker did not report eligibility. These diagnostics do not change bundle loading or generation. Native calibration also reports reference-token NLL with the serving latent-prefix policy and configured raw retrieval budget. The audit records the candidate loss and its outcome separately from the final loss: a worse candidate is rejected, an exact tie is retained without claiming a serving improvement, and only a strictly lower loss is marked as improved. If experimental validation keeps the baseline, no serving candidate is scored. Neither metric tests free generation or tool-call accuracy; rebuild the worker if it cannot verify the serving-prefix policy.
 
 To check a new architecture before conversion, use the worker built above:
 

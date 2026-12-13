@@ -10,6 +10,16 @@ PHOTON Rebuilt 是参考[市川佑馬博士等人的论文](https://aclanthology
 
 ## Community contributions / コミュニティの貢献 / 社区贡献
 
+
+- [@chriskzy](https://github.com/chriskzy), [PR #29](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/29): Audit native calibration with the serving prefix policy. / 運用時のプレフィル条件でネイティブ校正を検証。 / 按服务端前缀策略验证原生校准。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #34](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/34): Add warm-cache receipts and opt-in full verification. / 展開済みキャッシュの軽量確認と任意の全量照合。 / 增加缓存快速校验及可选全量验证。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #35](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/35): Optimize native C++ inference paths. / C++推論の処理を最適化。 / 优化 C++ 推理路径。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #36](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/36): Reduce redundant calculations in ICAE and MTP training. / ICAE・MTP学習の重複計算を削減。 / 减少 ICAE 和 MTP 训练中的重复计算。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #37](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/37): Add optional SiLU and multi-head salience pooling. / SiLUと複数ヘッドの集約を任意で追加。 / 增加可选的 SiLU 和多头显著性汇聚。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #38](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/38): Cache and deduplicate adapter evaluation and training. / Adapter評価・学習の再計算を削減。 / 减少 Adapter 评估与训练中的重复计算。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #39](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/39): Cache MTP projection and expose backend-gated row splitting. / MTP投影を再利用し、対応バックエンド向けrow分割を追加。 / 复用 MTP 投影，并为兼容后端提供行切分。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #40](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/40): Optimize PromptRecall and add optional Q8 KV in HierGen. / PromptRecallを最適化し、HierGenに任意のQ8 KVを追加。 / 优化 PromptRecall，在 HierGen 中加入可选 Q8 KV。
+
 - [@Nicolas0315](https://github.com/Nicolas0315), [PR #1](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/1): fixed a smoke-test failure when the temporary directory is accessed through a symbolic link.
   - 一時ディレクトリをシンボリックリンク経由で使うとスモークテストが失敗する問題を修正。
   - 修复了通过符号链接访问临时目录时冒烟测试失败的问题。

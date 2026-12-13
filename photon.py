@@ -92,7 +92,7 @@ def render_request(render, history, *, header_first=False):
     return request
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False):
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            encoding="utf-8",bufsize=1) as proc:
@@ -105,6 +105,10 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 raise RuntimeError("Shino Engine worker failed during startup")
             if header_first and not ready.get("header_first"):
                 raise RuntimeError("--header-first requires an α1.4-compatible worker and a bundle with a learned converter")
+            if compact_kv and not ready.get("compact_kv"):
+                raise RuntimeError("--compact-kv requires a bundle with learned HierGen weights and a compatible worker")
+            if fast_prefill and not ready.get("fast_prefill"):
+                raise RuntimeError("--fast-prefill requires a bundle with learned HierGen weights and a compatible worker")
             history=[]
             while True:
                 if prompt is None:
@@ -125,6 +129,10 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                          "temperature":0,"top_p":1,"seed":42}
                 if header_first:
                     request["header_first"] = True
+                if compact_kv:
+                    request["compact_kv"] = True
+                if fast_prefill:
+                    request["fast_prefill"] = True
                 proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
                 proc.stdin.flush()
                 decoder=codecs.getincrementaldecoder("utf-8")("replace")
@@ -171,13 +179,17 @@ def chat_command(argv):
     parser.add_argument("--prompt")
     parser.add_argument("--header-first", action="store_true",
                         help="Prefill eligible chat role tokens before the learned HierGen prefix")
+    parser.add_argument("--compact-kv",action="store_true",help="Use Q8_0 K/V cache on the learned HierGen path")
+    parser.add_argument("--fast-prefill",action="store_true",help="Opt in to grouped final-token prefill (can change generated tokens)")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
+    parser.add_argument("--verify-cache",action="store_true",
+                        help="Recompute full SHA-256 digests of cached payloads on startup")
     args=parser.parse_args(argv)
     require_gpu(parser,args)
-    config=resolve(args.bundle,args.bundle_cache)
+    config=resolve(args.bundle,args.bundle_cache,verify_cache=args.verify_cache)
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
-         gpu_arguments(args), header_first=args.header_first)
+         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill)
     return 0
 
 

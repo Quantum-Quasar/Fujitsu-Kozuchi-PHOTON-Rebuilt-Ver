@@ -13,6 +13,33 @@ from calibration_data import examples, tokenize, write_sidecar
 from converter import digest
 
 
+def latent_serving_audit(score):
+    rows = score.get("teacher_latent_rows_peak")
+    eligible = score.get("serving_latent_prefix_eligible")
+    if type(rows) is not int or rows < 0 or type(eligible) is not bool:
+        status = "unverified_worker"
+        rows, eligible = None, None
+    elif eligible:
+        status = "serving_eligible_unverified"
+    else:
+        status = "teacher_only_latents" if rows else "raw_only"
+    return {"teacher_latent_rows_peak": rows, "serving_latent_prefix_eligible": eligible,
+            "latent_serving_status": status}
+
+
+def serving_prefix_nll(score, target_tokens):
+    nll = score.get("nll")
+    if score.get("teacher_prefix_policy") != "serving" or type(nll) not in (int, float) or not math.isfinite(nll):
+        raise ValueError("native worker did not return a finite serving-prefix NLL; rebuild the worker")
+    scored_tokens = score.get("tokens")
+    if target_tokens <= 0 or type(scored_tokens) is not int or scored_tokens != target_tokens:
+        raise ValueError("native worker did not score all serving-prefix target tokens")
+    audit = latent_serving_audit(score)
+    if audit["latent_serving_status"] in {"unverified_worker", "teacher_only_latents"}:
+        raise ValueError("native worker returned an inconsistent serving-prefix latent audit; rebuild the worker")
+    return nll
+
+
 def train(args, source, source_sha, output):
     chunk, prefix, rank = args.chunk, args.prefix, args.rank
     if not (4 <= chunk <= 2048 and chunk % 4 == 0 and 0 <= args.tail < chunk
@@ -23,6 +50,7 @@ def train(args, source, source_sha, output):
         raise ValueError("the calibration and validation prompts must be distinct")
     training = tokenize(args.worker, source, train_rows, args.calibration_max_tokens, chunk)
     validation = tokenize(args.worker, source, eval_rows, args.calibration_max_tokens, chunk)
+    validation_target_tokens = sum(len(row["ids"]) - row["prompt_tokens"] for row in validation)
     table = next(tensor for tensor in GGUFReader(source).tensors if tensor.name == "token_embd.weight")
     width = int(table.shape[0])
     indices = np.linspace(0, len(table.data) - 1, min(512, len(table.data)), dtype=np.int64)
@@ -66,11 +94,19 @@ def train(args, source, source_sha, output):
         path = Path(folder) / "candidate.gguf"
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=errors, encoding="utf-8", env=env) as engine:
-            def score(point, rows):
+            validation_audits = {}
+            serving_latent_peaks = {}
+
+            def score(point, rows, *, prefix_policy="experimental"):
                 path.unlink(missing_ok=True)
                 write_sidecar(path, source_sha, config, {}, parameters(*point))
                 request = {"hierarchy": {**config, "source_sha256": source_sha, "weights": str(path)},
-                           "examples": rows}
+                           "examples": rows, "teacher_prefix_policy": prefix_policy}
+                if prefix_policy == "serving":
+                    # Native sidecars use generic HierGen profile (no extra
+                    # tool/active-turn tokens); match the converter's raw budget.
+                    retrieval = getattr(args, "retrieval_tokens", None)
+                    request["hierarchy"]["retrieval_tokens"] = 32 if retrieval is None else retrieval
                 engine.stdin.write(json.dumps(request) + "\n")
                 engine.stdin.flush()
                 line = engine.stdout.readline()
@@ -81,6 +117,12 @@ def train(args, source, source_sha, output):
                 result = json.loads(line)
                 if "error" in result:
                     raise ValueError(result["error"])
+                if prefix_policy == "serving":
+                    nll = serving_prefix_nll(result, validation_target_tokens)
+                    serving_latent_peaks[point] = result["teacher_latent_rows_peak"]
+                    return nll
+                if rows is validation:
+                    validation_audits[point] = latent_serving_audit(result)
                 return result["nll"]
 
             baseline = (0.0, 1.0, 1.0)
@@ -128,6 +170,20 @@ def train(args, source, source_sha, output):
                     point, after = zero_point, zero_val
                 if not math.isfinite(after) or after > before:
                     point, after = baseline, before
+                serving_before = score(baseline, validation, prefix_policy="serving")
+                serving_candidate = None
+                serving_result = "baseline_retained"
+                serving_after = serving_before
+                if point != baseline:
+                    serving_candidate = score(point, validation, prefix_policy="serving")
+                    if serving_candidate > serving_before:
+                        point, after = baseline, before
+                        serving_result = "candidate_rejected"
+                    elif serving_candidate < serving_before:
+                        serving_after = serving_candidate
+                        serving_result = "candidate_improved"
+                    else:
+                        serving_result = "candidate_tied"
             finally:
                 engine.stdin.close()
                 try:
@@ -138,6 +194,14 @@ def train(args, source, source_sha, output):
     audit = {"backend": "native", "device": args.calibration_device, "train_examples": len(training),
              "validation_examples": len(validation), "train_examples_used": len(training),
              "validation_nll_initial": before, "validation_nll_final": after,
+             "validation_serving_prefix_nll_initial": serving_before,
+             "validation_serving_prefix_nll_final": serving_after,
+             "validation_serving_prefix_nll_candidate": serving_candidate,
+             "validation_serving_prefix_result": serving_result,
+             "validation_serving_prefix_target_tokens": validation_target_tokens,
+             "validation_serving_prefix_latent_rows_peak_initial": serving_latent_peaks[baseline],
+             "validation_serving_prefix_latent_rows_peak_final": serving_latent_peaks[point],
+             **validation_audits[point],
              "pooling_slope": point[0], "prefix_gain": point[1], "prefix_taper": point[2],
              "train_sha256": digest(args.train), "validation_sha256": digest(args.validation)}
     write_sidecar(output, source_sha, config, audit, parameters(*point))

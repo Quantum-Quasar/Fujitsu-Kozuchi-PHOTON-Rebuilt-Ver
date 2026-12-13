@@ -1,6 +1,19 @@
 # Changelog / 更新履歴 / 更新日志
 
-## Unreleased / 未リリース / 尚未发布
+## α1.4.1 — 2026-12-14
+
+- [PR #29](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/29): Audit native calibration with the serving prefix policy. / 運用時のプレフィル条件でネイティブ校正を検証。 / 按服务端前缀策略验证原生校准。
+- [PR #34](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/34): Add warm-cache receipts and opt-in full verification. / 展開済みキャッシュの軽量確認と任意の全量照合。 / 增加缓存快速校验及可选全量验证。
+- [PR #35](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/35): Optimize native C++ inference paths. / C++推論の処理を最適化。 / 优化 C++ 推理路径。
+- [PR #36](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/36): Reduce redundant calculations in ICAE and MTP training. / ICAE・MTP学習の重複計算を削減。 / 减少 ICAE 和 MTP 训练中的重复计算。
+- [PR #37](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/37): Add optional SiLU and multi-head salience pooling. / SiLUと複数ヘッドの集約を任意で追加。 / 增加可选的 SiLU 和多头显著性汇聚。
+- [PR #38](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/38): Cache and deduplicate adapter evaluation and training. / Adapter評価・学習の再計算を削減。 / 减少 Adapter 评估与训练中的重复计算。
+- [PR #39](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/39): Cache MTP projection and expose backend-gated row splitting. / MTP投影を再利用し、対応バックエンド向けrow分割を追加。 / 复用 MTP 投影，并为兼容后端提供行切分。
+- [PR #40](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/40): Optimize PromptRecall and add optional Q8 KV in HierGen. / PromptRecallを最適化し、HierGenに任意のQ8 KVを追加。 / 优化 PromptRecall，在 HierGen 中加入可选 Q8 KV。
+
+- The pinned CUDA backend does not provide row splitting; use layer or none. Q8 KV and grouped final-token prefill are opt-in and can change answers. / 現行固定CUDAバックエンドはrow分割非対応です。layerまたはnoneを使用してください。Q8 KVと末尾トークンの一括処理は任意で、回答が変わることがあります。 / 当前固定的 CUDA 后端不支持行切分，请使用 layer 或 none。Q8 KV 和末尾 token 批处理均为可选功能，可能改变回答。
+
+- The separate experimental row backend passed an Inkling2-mini smoke test (RTX 5090 + RTX 3060); both GPUs executed nonempty rows. No throughput or accuracy gain was measured. / 別ビルドの実験的rowバックエンドでInkling2-miniの2 GPU基本動作を確認（RTX 5090＋RTX 3060）。速度・精度向上は未測定。 / 单独构建的实验性行切分后端通过双 GPU 基本验证，未测量速度或准确率提升。
 
 ## α1.4 — 2026-12-11
 

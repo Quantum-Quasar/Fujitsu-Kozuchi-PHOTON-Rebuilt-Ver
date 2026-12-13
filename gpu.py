@@ -6,8 +6,8 @@ import math
 def add_arguments(parser):
     parser.add_argument("--gpu-layers",type=int,
                         help="Layers to offload to the GPUs (default: all)")
-    parser.add_argument("--split-mode",choices=("none","layer"),
-                        help="How to split the model across GPUs (default: layer)")
+    parser.add_argument("--split-mode",choices=("none","layer","row"),
+                        help="How to split the model across GPUs (default: layer; use row for tensor parallelism)")
     parser.add_argument("--main-gpu",type=int,
                         help="GPU used when --split-mode none (default: 0)")
     parser.add_argument("--tensor-split",

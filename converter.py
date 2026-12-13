@@ -124,10 +124,10 @@ def metadata(weights):
             raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
         else:
             info[name]=int(field.contents())
-    for name in ("mtp_steps","mtp_rank"):
+    for name,default in (("mtp_steps",0),("mtp_rank",info["rank"]),("salience_heads",1),("nonlinear_mlp",0)):
         field=reader.get_field("photon."+name)
         if field is None:
-            info[name]=0 if name=="mtp_steps" else info["rank"]
+            info[name]=default
         elif field.types!=[GGUFValueType.UINT32]:
             raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
         else:
@@ -135,7 +135,7 @@ def metadata(weights):
     return reader,info
 
 
-def find_sidecar(source,explicit,directories,required_mtp_steps=0):
+def find_sidecar(source,explicit,directories,required_mtp_steps=0, salience_heads=None, nonlinear_mlp=None):
     if explicit is not None:
         return explicit.resolve()
     matched=[]
@@ -145,7 +145,9 @@ def find_sidecar(source,explicit,directories,required_mtp_steps=0):
                 _,info=metadata(path)
             except (ValueError,OSError,TypeError,OverflowError):
                 continue
-            if info["source_sha256"]==source and info["mtp_steps"]==required_mtp_steps:
+            if (info["source_sha256"]==source and info["mtp_steps"]==required_mtp_steps
+                    and (salience_heads is None or info["salience_heads"]==salience_heads)
+                    and (nonlinear_mlp is None or bool(info["nonlinear_mlp"])==nonlinear_mlp)):
                 matched.append((info["training_steps"],path.resolve()))
     if not matched:
         return None
@@ -163,14 +165,17 @@ def validate_weights(reader,info,width):
             and 0<=tail<chunk and info["training_steps"]>0
             and 0<=mtp_steps<=4 and (mtp_steps==0 or 1<=mtp_rank<=256)):
         raise ValueError("unsupported HierGen training dimensions")
+    heads=info.get("salience_heads",1)
+    if not 1<=heads<=8 or width%heads or info.get("nonlinear_mlp",0) not in (0,1):
+        raise ValueError("unsupported HierGen salience or nonlinear MLP metadata")
     shapes={
         "chunk_weights":(chunk,), "chunk_down":(width*4,rank), "chunk_up":(rank,width),
         "converter_down":(width,rank), "converter_up":(rank,width*prefix),
         "converter_gate":(width,prefix), "converter_bias":(width,prefix),"embedding_rms":(1,),
     }
     tensors={t.name:t for t in reader.tensors}
-    if "photon.salience" in tensors:
-        shapes["salience"]=(width,)
+    if "photon.salience" in tensors or heads>1:
+        shapes["salience"]=(width,) if heads==1 else (width,heads)
     if mtp_steps>0:
         shapes["mtp_down"]=(2*width,mtp_rank)
         shapes["mtp_up"]=(mtp_rank,mtp_steps*width)
@@ -211,7 +216,11 @@ def convert(args):
 def convert_source(args,source_path,layout):
     from bundle import pack
     source_hash=digest(source_path)
-    sidecar=find_sidecar(source_hash,args.sidecar,args.sidecar_dir,getattr(args,"mtp_steps",0))
+    heads=getattr(args,"salience_heads",None)
+    nonlinear=getattr(args,"nonlinear_mlp",None)
+    # Auto-selection should not silently activate optional experimental formats.
+    sidecar=find_sidecar(source_hash,args.sidecar,args.sidecar_dir,getattr(args,"mtp_steps",0),
+                         heads or 1, bool(nonlinear))
     check=subprocess.run([str(args.worker.resolve()),"check-portable",str(source_path)],
                          encoding="utf-8",capture_output=True,check=False,timeout=240,
                          env=dict(os.environ,CUDA_VISIBLE_DEVICES=""))
@@ -235,6 +244,10 @@ def convert_source(args,source_path,layout):
             requested_mtp_steps=getattr(args,"mtp_steps",0)
             if requested_mtp_steps and info["mtp_steps"]!=requested_mtp_steps:
                 raise ValueError("sidecar MTP steps do not match --mtp-steps")
+            if heads is not None and info["salience_heads"]!=heads:
+                raise ValueError("sidecar salience heads do not match --salience-heads")
+            if nonlinear is not None and bool(info["nonlinear_mlp"])!=nonlinear:
+                raise ValueError("sidecar MLP does not match --nonlinear-mlp")
             if info["source_sha256"] != source_hash:
                 raise ValueError("trained PHOTON weights do not match the source GGUF SHA-256")
             validate_weights(reader,info,layout["embedding_shape"][0])
@@ -258,6 +271,9 @@ def calibrate(args,source,source_hash,sidecar,parity):
     from calibration_data import TorchBackendUnavailable
     mtp_steps=getattr(args,"mtp_steps",0)
     token_conditioned=parity.get("embedding_interface")=="token-conditioned"
+    extended=bool(getattr(args,"nonlinear_mlp",False) or (getattr(args,"salience_heads",None) or 1)>1)
+    if extended and (token_conditioned or args.calibration_backend=="native"):
+        raise ValueError("--salience-heads > 1 and --nonlinear-mlp require the torch calibration backend")
     if mtp_steps>0 and (token_conditioned or args.calibration_backend=="native"):
         raise ValueError("--mtp-steps requires the torch calibration backend")
     if token_conditioned and args.calibration_backend=="torch":
@@ -267,7 +283,7 @@ def calibrate(args,source,source_hash,sidecar,parity):
             from calibrate import train
             return train(args,source,source_hash,sidecar)
         except (ImportError,TorchBackendUnavailable):
-            if args.calibration_backend=="torch" or mtp_steps>0:
+            if args.calibration_backend=="torch" or mtp_steps>0 or extended:
                 raise
     from calibrate_native import train
     return train(args,source,source_hash,sidecar)
@@ -372,6 +388,8 @@ def main():
     make.add_argument("--calibration-device",default="cpu")
     make.add_argument("--calibration-backend",choices=("auto","torch","native"),default="auto")
     make.add_argument("--calibration-max-tokens",type=int,default=1024)
+    make.add_argument("--salience-heads",type=int,choices=range(1,9),metavar="1–8")
+    make.add_argument("--nonlinear-mlp",action="store_true",default=None)
     make.add_argument("--mtp-steps",type=int,default=0,choices=range(5),metavar="0–4")
     start=commands.add_parser("run",help="Generate from stdin using a .photon file")
     start.add_argument("bundle",type=Path)

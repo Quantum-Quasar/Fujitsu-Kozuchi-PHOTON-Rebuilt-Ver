@@ -27,32 +27,35 @@ def greedy_continue(
     if lora_modules is not None:
         set_lora_enabled(lora_modules, False)
 
-    if past_key_values is None:
+    # Use KV-cached decoding for both soft-prompt (past_key_values=None) and KV-injected
+    # modes to avoid O(T^2) full-prefix re-encoding on every generated token.
+    call_kwargs = {"inputs_embeds": prefix_embeds[None], "use_cache": True}
+    if past_key_values is not None:
+        call_kwargs["past_key_values"] = past_key_values
+    out = model(**call_kwargs)
+    past = getattr(out, "past_key_values", None)
+    token = int(out.logits[0, -1].argmax().item())
+    if token in stop_ids:
+        return generated
+    generated.append(token)
+    if past is None:
+        # Fallback for minimal mock models that do not return past_key_values.
         embeds = prefix_embeds
-        for _ in range(max_new_tokens):
+        for _ in range(max_new_tokens - 1):
+            next_embed = model.get_input_embeddings()(
+                torch.tensor([token], device=embeds.device)
+            )[0]
+            embeds = torch.cat((embeds, next_embed[None]), dim=0)
             logits = model(inputs_embeds=embeds[None], use_cache=False).logits[0, -1]
             token = int(logits.argmax().item())
             if token in stop_ids:
                 break
             generated.append(token)
-            next_embed = model.get_input_embeddings()(
-                torch.tensor([token], device=embeds.device)
-            )[0]
-            embeds = torch.cat((embeds, next_embed[None]), dim=0)
         return generated
 
-    out = model(
-        inputs_embeds=prefix_embeds[None],
-        past_key_values=past_key_values,
-        use_cache=True,
-    )
-    past = out.past_key_values
-    token = int(out.logits[0, -1].argmax().item())
-    if token in stop_ids:
-        return generated
-    generated.append(token)
+    embed_layer = model.get_input_embeddings()
     for _ in range(max_new_tokens - 1):
-        next_embed = model.get_input_embeddings()(
+        next_embed = embed_layer(
             torch.tensor([[token]], device=prefix_embeds.device)
         )
         out = model(inputs_embeds=next_embed, past_key_values=past, use_cache=True)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import bisect
 from pathlib import Path
 
 from photon_adapter.data import load_jsonl, split_prompt_sets
@@ -65,36 +66,51 @@ def tokenize_transformers(gguf: Path, rows: list[dict], maximum: int, chunk: int
 def _fact_token_spans(tokenizer, document: str, document_ids: list[int], fact_lines: list[str]) -> list[list[int]]:
     """Map fact_lines to approximate [start, end) token spans inside document_ids."""
     spans: list[list[int]] = []
-    if not fact_lines:
+    if not fact_lines or not document_ids:
         return spans
-    # Char-offset alignment via progressive encode is brittle; use substring search on
-    # decoded prefixes for robust-enough AE window targeting on synthetic corpora.
+
+    n = len(document_ids)
+    # Fast path: O(N) cumulative single-token decoded lengths + O(log N) bisect per fact.
+    # Verify exact additivity against the full decode; fall back to prefix binary search if
+    # the tokenizer strips/merges characters across token boundaries.
+    cum = [0] * (n + 1)
+    acc = 0
+    for idx, tid in enumerate(document_ids, 1):
+        acc += len(tokenizer.decode([tid], skip_special_tokens=True))
+        cum[idx] = acc
+    full_len = len(tokenizer.decode(document_ids, skip_special_tokens=True))
+    use_fast = (acc == full_len)
+
     for line in fact_lines:
         needle = line.strip()
         if not needle or needle not in document:
             continue
         char_start = document.index(needle)
         char_end = char_start + len(needle)
-        start_tok, end_tok = 0, len(document_ids)
-        # Binary-ish scan: find smallest prefix whose decode length covers char_end.
-        lo, hi = 0, len(document_ids)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            prefix = tokenizer.decode(document_ids[:mid], skip_special_tokens=True)
-            if len(prefix) < char_end:
-                lo = mid + 1
-            else:
-                hi = mid
-        end_tok = max(1, min(len(document_ids), lo))
-        lo, hi = 0, end_tok
-        while lo < hi:
-            mid = (lo + hi) // 2
-            prefix = tokenizer.decode(document_ids[:mid], skip_special_tokens=True)
-            if len(prefix) <= char_start:
-                lo = mid + 1
-            else:
-                hi = mid
-        start_tok = max(0, min(end_tok - 1, lo - 1))
+        if use_fast:
+            lo = bisect.bisect_left(cum, char_end, 0, n)
+            end_tok = max(1, min(n, lo))
+            lo2 = bisect.bisect_right(cum, char_start, 0, end_tok)
+            start_tok = max(0, min(end_tok - 1, lo2 - 1))
+        else:
+            lo, hi = 0, n
+            while lo < hi:
+                mid = (lo + hi) // 2
+                prefix = tokenizer.decode(document_ids[:mid], skip_special_tokens=True)
+                if len(prefix) < char_end:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            end_tok = max(1, min(n, lo))
+            lo, hi = 0, end_tok
+            while lo < hi:
+                mid = (lo + hi) // 2
+                prefix = tokenizer.decode(document_ids[:mid], skip_special_tokens=True)
+                if len(prefix) <= char_start:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            start_tok = max(0, min(end_tok - 1, lo - 1))
         if end_tok > start_tok:
             spans.append([start_tok, end_tok])
     return spans
