@@ -735,14 +735,24 @@ public:
         evaluate(count - 1);
     }
 
-    std::vector<std::vector<float>> verify_batch(const llama_token * tokens, int count, int vocabulary) {
+    std::vector<const float *> verify_batch_views(const llama_token * tokens, int count) {
         append_draft(tokens, count);
-        std::vector<std::vector<float>> result;
-        result.reserve(count);
+        std::vector<const float *> views;
+        views.reserve(count);
         for (int i = 0; i < count; ++i) {
             const float * scores = llama_get_logits_ith(ctx.get(), i);
             require(scores != nullptr, "runtime did not return verification batch logits");
-            result.emplace_back(scores, scores + vocabulary);
+            views.push_back(scores);
+        }
+        return views;
+    }
+
+    std::vector<std::vector<float>> verify_batch(const llama_token * tokens, int count, int vocabulary) {
+        const auto views = verify_batch_views(tokens, count);
+        std::vector<std::vector<float>> result;
+        result.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            result.emplace_back(views[i], views[i] + vocabulary);
         }
         return result;
     }
@@ -2390,6 +2400,36 @@ static RenderedUserSpan rendered_user_span(llama_model * model, const std::strin
     };
     if (!utf8_boundary(begin) || !utf8_boundary(end)) return {};
     const auto * vocab = llama_model_get_vocab(model);
+    // Fast O(N) byte-offset alignment over already-tokenized prompt; avoids re-running
+    // llama_tokenize() 4x per turn when token pieces sum cleanly to text.size().
+    {
+        int64_t cursor = 0;
+        int fast_a = -1;
+        int fast_b = -1;
+        bool exact_ok = true;
+        char piece_buf[256];
+        for (size_t idx = 0; idx < prompt.size(); ++idx) {
+            if (fast_a < 0 && cursor == begin) fast_a = static_cast<int>(idx);
+            if (fast_b < 0 && cursor == end) fast_b = static_cast<int>(idx);
+            const int n = llama_token_to_piece(vocab, prompt[idx], piece_buf, sizeof(piece_buf), 0, true);
+            if (n < 0) {
+                exact_ok = false;
+                break;
+            }
+            if (cursor + n > static_cast<int64_t>(text.size()) ||
+                (n > 0 && std::memcmp(text.data() + cursor, piece_buf, static_cast<size_t>(n)) != 0)) {
+                exact_ok = false;
+                break;
+            }
+            cursor += n;
+        }
+        if (exact_ok && cursor == static_cast<int64_t>(text.size())) {
+            if (fast_b < 0 && cursor == end) fast_b = static_cast<int>(prompt.size());
+            if (fast_a >= 0 && fast_b > fast_a) {
+                return RenderedUserSpan{fast_a, fast_b};
+            }
+        }
+    }
     const auto align = [&](int64_t bytes) {
         if (bytes == static_cast<int64_t>(text.size())) return static_cast<int>(prompt.size());
         const int count = -llama_tokenize(vocab, text.data(), bytes, nullptr, 0, true, true);
@@ -2881,6 +2921,8 @@ static void run(json config, int budget, int threads, const GpuOptions & options
 // rewrite. Raw byte frames let the gateway assemble split UTF-8 characters.
 class TokenStream {
 public:
+    explicit TokenStream(bool wait_for_ack = true) : require_ack(wait_for_ack) {}
+
     bool emit(const std::string & text, bool final = false) {
         if (cancelled) {
             return false;
@@ -2894,6 +2936,9 @@ public:
         const std::vector<uint8_t> bytes(text.begin() + committed.size(), text.begin() + end);
         committed.assign(text, 0, end);
         write_json({{"piece", bytes}});
+        if (!require_ack) {
+            return true;
+        }
         std::string command;
         require(bool(std::getline(std::cin, command)) && (command == "continue" || command == "stop"),
                 "invalid stream acknowledgement");
@@ -2903,6 +2948,7 @@ public:
 
 private:
     std::string committed;
+    bool require_ack = true;
     bool cancelled = false;
 };
 
@@ -2933,7 +2979,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
-        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
+        bool stream, stream_no_ack, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
         int inkling_header_begin = -1;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
@@ -3003,6 +3049,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     "invalid generation budget");
             const int requested = limit.get<int>();
             stream = request.value("stream", false);
+            stream_no_ack = request.value("stream_no_ack", false);
             reference = offline_probe && request.value("reference", false);
             omit_initial_prefix = offline_probe && request.value("omit_initial_prefix", false);
             require(!omit_initial_prefix || (!reference && !stream), "initial prefix ablation is offline only");
@@ -3109,7 +3156,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(top_p, 1));
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(seed));
         }
-        TokenStream output;
+        TokenStream output(!stream_no_ack);
         TokenObserver observe;
         if (stream) {
             write_json({{"accepted", true}});

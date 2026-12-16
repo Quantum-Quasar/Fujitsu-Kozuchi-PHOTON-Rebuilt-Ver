@@ -501,64 +501,65 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
     return result;
 }
 
-static std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature, float top_p) {
-    require(!logits.empty() && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f,
+static llama_token greedy_argmax_ptr(const float * logits, int vocabulary) {
+    const float * best = std::max_element(logits, logits + vocabulary);
+    require(best != logits + vocabulary && std::isfinite(*best), "model returned a non-finite logit");
+    return static_cast<llama_token>(best - logits);
+}
+
+static std::vector<double> softmax_top_p_ptr(const float * logits, size_t n, float temperature, float top_p) {
+    require(n > 0 && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f,
             "invalid stochastic sampling distribution parameters");
-    const float peak = *std::max_element(logits.begin(), logits.end());
+    const float peak = *std::max_element(logits, logits + n);
     require(std::isfinite(peak), "model returned a non-finite logit");
     const double inv_temp = 1.0 / static_cast<double>(temperature);
-    std::vector<double> probs(logits.size(), 0.0);
+    // Pre-filter below peak - 25*temp (exp(-25) ~ 1.4e-11) BEFORE calling std::exp()
+    // to avoid O(V) transcendental calls on large vocabularies.
+    const float cutoff = peak - 25.0f * temperature;
+    std::vector<size_t> active;
+    active.reserve(256);
+    std::vector<double> probs(n, 0.0);
     double sum = 0.0;
-    for (size_t i = 0; i < logits.size(); ++i) {
-        if (std::isfinite(logits[i])) {
-            const double weight = std::exp((static_cast<double>(logits[i]) - peak) * inv_temp);
+    for (size_t i = 0; i < n; ++i) {
+        const float v = logits[i];
+        if (v >= cutoff && std::isfinite(v)) {
+            const double weight = std::exp((static_cast<double>(v) - peak) * inv_temp);
             probs[i] = weight;
             sum += weight;
+            active.push_back(i);
         }
     }
     require(std::isfinite(sum) && sum > 0.0, "invalid softmax normalizer");
     const double inv_sum = 1.0 / sum;
-    for (double & p : probs) {
-        p *= inv_sum;
+    for (size_t idx : active) {
+        probs[idx] *= inv_sum;
     }
-    if (top_p < 1.0f) {
-        // Filter negligible tail entries before sorting to avoid O(V log V) sort
-        // on large vocabularies; fall back to full sort only if mass is insufficient.
-        const double threshold = std::exp(-18.0) * inv_sum;
-        std::vector<size_t> order;
-        order.reserve(256);
-        double filtered_mass = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            if (probs[i] >= threshold) {
-                order.push_back(i);
-                filtered_mass += probs[i];
-            }
-        }
-        if (filtered_mass < static_cast<double>(top_p)) {
-            order.resize(probs.size());
-            std::iota(order.begin(), order.end(), 0);
-        }
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    if (top_p < 1.0f && active.size() > 1) {
+        std::sort(active.begin(), active.end(), [&](size_t a, size_t b) {
             return probs[a] > probs[b];
         });
         double kept_sum = 0.0;
-        size_t cutoff = 0;
-        for (; cutoff < order.size(); ++cutoff) {
-            kept_sum += probs[order[cutoff]];
+        size_t keep_count = 0;
+        for (; keep_count < active.size(); ++keep_count) {
+            kept_sum += probs[active[keep_count]];
             if (kept_sum >= static_cast<double>(top_p)) {
-                ++cutoff;
+                ++keep_count;
                 break;
             }
         }
-        std::vector<double> filtered(probs.size(), 0.0);
-        const double inv_kept = 1.0 / kept_sum;
-        for (size_t i = 0; i < cutoff; ++i) {
-            const size_t idx = order[i];
-            filtered[idx] = probs[idx] * inv_kept;
+        for (size_t i = keep_count; i < active.size(); ++i) {
+            probs[active[i]] = 0.0;
         }
-        probs.swap(filtered);
+        const double inv_kept = 1.0 / kept_sum;
+        for (size_t i = 0; i < keep_count; ++i) {
+            probs[active[i]] *= inv_kept;
+        }
     }
     return probs;
+}
+
+static std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature, float top_p) {
+    return softmax_top_p_ptr(logits.data(), logits.size(), temperature, top_p);
 }
 
 static llama_token sample_categorical(const std::vector<double> & probs, std::mt19937_64 & rng) {
@@ -654,6 +655,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
     int cached_tools_len = 0;
+    int last_search_end = -1;
+    std::vector<llama_token> cached_recovered;
     const auto apply_parent = [&](bool rollover) {
         // Preserve static tools KV prefix across chunk rollovers instead of wiping & re-prefilling.
         if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
@@ -669,6 +672,18 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const int hdr_stop = std::min(user_hdr_end, archived);
         const bool has_header = hdr_stop > user_hdr_begin;
         bool moved_header = false;
+
+        // Memoize PromptRecall across rollovers when search_end has not advanced.
+        const int search_end = std::min(archived, instruction_start);
+        if (search_end != last_search_end) {
+            cached_recovered = recall.retrieve_records(search_end);
+            last_search_end = search_end;
+        }
+        const auto & recovered = cached_recovered;
+
+        const int inst_copy_start = std::max(instruction_start, user_hdr_end);
+        const int inst_copy_len = archived > inst_copy_start ? archived - inst_copy_start : 0;
+
         if (use_latent_prefix) {
             const auto prefix_latents = hierarchy.condition(coarse.hidden());
             const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
@@ -690,24 +705,30 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                         ++header_first_rebuilds;
                     }
                 }
-                local.prefill_latents(prefix_latents, true, use_mtp);
+                const bool tokens_follow = !turn.prefix.empty() || (has_header && !moved_header) ||
+                                           !recovered.empty() || inst_copy_len > 0;
+                local.prefill_latents(prefix_latents, !tokens_follow, use_mtp);
                 if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, prefix_latents.size());
             }
         }
+        // Coalesce all post-latent token segments into one local.append() GPU launch.
+        std::vector<llama_token> post_latent;
+        post_latent.reserve(turn.prefix.size() + (has_header && !moved_header ? static_cast<size_t>(hdr_stop - user_hdr_begin) : 0) +
+                            recovered.size() + static_cast<size_t>(inst_copy_len));
         if (!turn.prefix.empty()) {
-            local.append(turn.prefix.data(), turn.prefix.size());
+            post_latent.insert(post_latent.end(), turn.prefix.begin(), turn.prefix.end());
         }
         if (has_header && !moved_header) {
-            local.append(prompt.data() + user_hdr_begin, hdr_stop - user_hdr_begin);
+            post_latent.insert(post_latent.end(), prompt.begin() + user_hdr_begin, prompt.begin() + hdr_stop);
         }
-        const int search_end = std::min(archived, instruction_start);
-        const auto recovered = recall.retrieve_records(search_end);
         if (!recovered.empty()) {
-            local.append(recovered.data(), recovered.size());
+            post_latent.insert(post_latent.end(), recovered.begin(), recovered.end());
         }
-        const int inst_copy_start = std::max(instruction_start, user_hdr_end);
-        if (archived > inst_copy_start) {
-            local.append(prompt.data() + inst_copy_start, archived - inst_copy_start);
+        if (inst_copy_len > 0) {
+            post_latent.insert(post_latent.end(), prompt.begin() + inst_copy_start, prompt.begin() + archived);
+        }
+        if (!post_latent.empty()) {
+            local.append(post_latent.data(), static_cast<int>(post_latent.size()));
         }
         (void)rollover;
         copied = std::max(copied, static_cast<int>(recovered.size()));
@@ -881,7 +902,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             }
 
             const llama_pos pos_before = local.position;
-            const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
+            const auto target_logits = local.verify_batch_views(verify_tokens.data(), k + 1);
             local_peak = std::max(local_peak, static_cast<int>(local.position));
             ++mtp_verify_batches;
             mtp_drafted += k;
@@ -895,7 +916,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 llama_token verified_tok = LLAMA_TOKEN_NULL;
                 bool match = false;
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[j], sampling.temperature, sampling.top_p);
+                    const auto p = softmax_top_p_ptr(target_logits[j], static_cast<size_t>(vocabulary), sampling.temperature, sampling.top_p);
                     const auto & q = draft_probs[j];
                     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
                     if (q[draft_tok] > 0.0 && u * q[draft_tok] <= p[draft_tok]) {
@@ -906,7 +927,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                         match = false;
                     }
                 } else {
-                    verified_tok = greedy_argmax(target_logits[j]);
+                    verified_tok = greedy_argmax_ptr(target_logits[j], vocabulary);
                     match = (verified_tok == draft_tok);
                 }
                 sampled_last = Clock::now();
@@ -947,10 +968,10 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 token = next_token;
             } else {
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[k], sampling.temperature, sampling.top_p);
+                    const auto p = softmax_top_p_ptr(target_logits[k], static_cast<size_t>(vocabulary), sampling.temperature, sampling.top_p);
                     next_token = sample_categorical(p, rng);
                 } else {
-                    next_token = greedy_argmax(target_logits[k]);
+                    next_token = greedy_argmax_ptr(target_logits[k], vocabulary);
                 }
                 sampled_last = Clock::now();
                 tokens.push_back(next_token);
