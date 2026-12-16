@@ -191,7 +191,7 @@ def train(args: argparse.Namespace) -> dict:
         offset = row["prompt_tokens"]
         prompt_embeds = embeds[:offset]
         soft = encoder.encode_chunks(prompt_embeds.float()[None]).to(dtype=embeds.dtype)
-        live = embeds[offset - min(args.chunk, offset):]
+        live = embeds[offset - min(args.chunk, offset):offset]
         conditioned = injector(soft, live[None])
         # Next-token prediction on the response span using conditioned prefix.
         response_start = offset

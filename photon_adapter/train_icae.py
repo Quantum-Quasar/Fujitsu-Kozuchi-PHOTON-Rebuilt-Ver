@@ -212,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
             model, prefix, emb, ids_t, encoder.lora_modules, past_key_values=past,
         )
 
+    qa_teacher_cache: dict[int, torch.Tensor] = {}
+    qa_teacher_cache_bytes = [0]
+
     def stage_loss(stage_name: str, row: dict, step_index: int):
         doc_ids, q_ids, r_ids, doc_emb, q_emb, r_emb = row_parts(row)
         past, memory = compress(doc_emb)
@@ -236,12 +239,27 @@ def main(argv: list[str] | None = None) -> int:
                 model, student_inputs[None], encoder.lora_modules, past_key_values=past,
             )[0, -len(r_ids):]
             qa = torch.nn.functional.cross_entropy(student_logits.float(), r_ids)
-            teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
-            teacher_emb = embed(teacher_ids)
             response_start = len(doc_ids) + len(q_ids)
+            row_key = id(row)
+            cached_t = qa_teacher_cache.get(row_key)
+            if cached_t is None:
+                teacher_emb = torch.cat((doc_emb, q_emb, r_emb), dim=0)
+                with torch.no_grad():
+                    set_lora_enabled(encoder.lora_modules, False)
+                    t_logits = model(inputs_embeds=teacher_emb[:-1][None], use_cache=False).logits[
+                        0, response_start - 1: response_start - 1 + len(r_ids)
+                    ]
+                    t_cpu = t_logits.detach().to("cpu", dtype=torch.float16)
+                    if qa_teacher_cache_bytes[0] + t_cpu.numel() * 2 <= 256 * 1024 * 1024:
+                        qa_teacher_cache[row_key] = t_cpu
+                        qa_teacher_cache_bytes[0] += t_cpu.numel() * 2
+                    teacher_logits_dev = t_logits
+            else:
+                teacher_logits_dev = cached_t.to(device=device, dtype=torch.float32, non_blocking=True)
             kl = isolated_qa_kl(
-                model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
+                model, prefix, None, response_start, r_ids, encoder.lora_modules,
                 past_key_values=past, student_logits=student_logits,
+                teacher_logits=teacher_logits_dev,
             )
         win_ids, win_emb = ae_window(row, doc_ids, doc_emb, step_index)
         ae = ae_full_loss(
@@ -304,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
             **before_extra,
         }, ensure_ascii=False), flush=True)
         best_sel = before_sel
+        best_eval = before
+        best_extra = before_extra
         stage_best = snapshot_encoder()
         for step in range(stage.steps):
             optimizer.zero_grad()
@@ -330,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
                 }, ensure_ascii=False), flush=True)
                 if sel >= best_sel:
                     best_sel = sel
+                    best_eval = score
+                    best_extra = extra
                     stage_best = snapshot_encoder()
         # Restore stage-best into encoder
         encoder.memory_embeddings.data.copy_(stage_best["memory_embeddings"].to(device))
@@ -338,8 +360,9 @@ def main(argv: list[str] | None = None) -> int:
         for module, (a, b) in zip(encoder.lora_modules, stage_best["lora"]):
             module.lora_A.data.copy_(a.to(device))
             module.lora_B.data.copy_(b.to(device))
-        after = eval_stage(stage.name)
-        after_sel, after_extra = selection_metric(stage.name, after)
+        # Reuse already-computed validation metrics for the restored stage_best checkpoint.
+        after = best_eval
+        after_sel, after_extra = best_sel, best_extra
         history.append({
             "stage": stage.name,
             "before": before,

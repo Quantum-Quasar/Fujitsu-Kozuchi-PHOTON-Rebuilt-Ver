@@ -21,7 +21,7 @@ def keep_last_kv(past_key_values, keep: int):
     for layer in legacy:
         if isinstance(layer, (tuple, list)) and len(layer) >= 2:
             key, value = layer[0], layer[1]
-            trimmed.append((key[:, :, -keep:, :], value[:, :, -keep:, :]))
+            trimmed.append((key[:, :, -keep:, :].contiguous().clone(), value[:, :, -keep:, :].contiguous().clone()))
         else:
             raise TypeError(f"unsupported past_key_values layer type: {type(layer)}")
     trimmed_t = tuple(trimmed)

@@ -4,6 +4,7 @@ from __future__ import annotations
 try:
     import torch
     from torch import nn
+    from torch.nn import functional as F
 except ImportError as error:  # pragma: no cover
     torch = None
     nn = None
@@ -45,7 +46,7 @@ if nn is not None:
             if self.enabled:
                 a = self.lora_A.to(dtype=x.dtype)
                 b = self.lora_B.to(dtype=x.dtype)
-                result = result + (x @ a.transpose(0, 1) @ b.transpose(0, 1)) * self.scaling
+                result = result + F.linear(F.linear(x * self.scaling, a), b)
             return result
 
 
@@ -74,6 +75,25 @@ if nn is not None:
         return created
 
 
+    def unwrap_lora_attention(model: nn.Module) -> int:
+        """Restore original frozen nn.Linear projections wrapped by inject_lora_attention."""
+        _require_torch()
+        restored = 0
+        backbone = getattr(model, "model", model)
+        layers = getattr(backbone, "layers", None)
+        if layers is None:
+            return 0
+        for layer in layers:
+            attn = getattr(layer, "self_attn", None)
+            if attn is None:
+                continue
+            for name, module in list(attn.named_children()):
+                if isinstance(module, LoRALinear):
+                    setattr(attn, name, module.base)
+                    restored += 1
+        return restored
+
+
     def set_lora_enabled(lora_modules: list[LoRALinear], enabled: bool) -> None:
         for module in lora_modules:
             module.enabled = enabled
@@ -85,6 +105,9 @@ else:  # pragma: no cover
             _require_torch()
 
     def inject_lora_attention(*args, **kwargs):
+        _require_torch()
+
+    def unwrap_lora_attention(*args, **kwargs):
         _require_torch()
 
     def set_lora_enabled(*args, **kwargs):

@@ -153,12 +153,12 @@ def evaluate(model,hierarchy,rows,tail,device):
 def project_output_logits(model,states):
     head=model.get_output_embeddings()
     if head is None:
-        weight=model.get_input_embeddings().weight.float()
-        logits=F.linear(states.float(),weight)
+        weight=model.get_input_embeddings().weight
+        logits=F.linear(states.to(dtype=weight.dtype),weight).float()
     else:
-        weight=head.weight.float()
-        bias=head.bias.float() if getattr(head,"bias",None) is not None else None
-        logits=F.linear(states.float(),weight,bias)
+        weight=head.weight
+        bias=head.bias if getattr(head,"bias",None) is not None else None
+        logits=F.linear(states.to(dtype=weight.dtype),weight,bias).float()
     cap=getattr(model.config,"final_logit_softcap",None)
     if cap is not None and cap>0:
         logits=torch.tanh(logits/cap)*cap
@@ -241,7 +241,7 @@ def cache_mtp_teacher_logits(model,target_h,mask,max_cache_bytes=256<<20):
     return cached
 
 
-def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None):
+def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None,compute_acc=True):
     draft_h=hierarchy.predict_mtp(h,e)
     # The output head acts independently on each row. Select valid states
     # before projection to avoid materializing vocabulary-sized padded rows.
@@ -250,16 +250,18 @@ def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=N
     with torch.no_grad():
         if cached_teacher is not None:
             t_flat=cached_teacher.reshape(-1,cached_teacher.shape[-1])[valid.cpu()].to(
-                device=d_flat.device,dtype=torch.float32)
+                device=d_flat.device,dtype=torch.float32,non_blocking=True)
         else:
             t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
     kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
                 log_target=True,reduction="batchmean")
     ce=F.cross_entropy(d_flat,y_flat)
-    with torch.no_grad():
-        teacher_top1=t_flat.argmax(-1)
-        acc=(d_flat.argmax(-1)==teacher_top1).float().mean().item()
+    acc=0.0
+    if compute_acc:
+        with torch.no_grad():
+            teacher_top1=t_flat.argmax(-1)
+            acc=(d_flat.argmax(-1)==teacher_top1).float().mean().item()
     return kl+0.1*ce,acc
 
 
@@ -302,14 +304,15 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
     for step in range(mtp_steps_total):
         optimizer.zero_grad()
         if batch_size<len(h):
-            indices=torch.randint(0,len(h),(batch_size,),device=device)
-            t_batch=train_teacher[indices.cpu()] if train_teacher is not None else None
+            cpu_indices=torch.randint(0,len(h),(batch_size,))
+            indices=cpu_indices.to(device=device,non_blocking=True)
+            t_batch=train_teacher[cpu_indices] if train_teacher is not None else None
             loss,_=mtp_batch_loss(model,hierarchy,h[indices],e[indices],
                                   th[indices],tid[indices],mask[indices],
-                                  cached_teacher=t_batch)
+                                  cached_teacher=t_batch,compute_acc=False)
         else:
             loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask,
-                                  cached_teacher=train_teacher)
+                                  cached_teacher=train_teacher,compute_acc=False)
         if not torch.isfinite(loss):
             raise ValueError("non-finite MTP calibration loss")
         loss.backward()
@@ -371,12 +374,15 @@ def train(args,source,source_sha,path):
         raise ValueError("the calibration and validation prompts must be distinct")
     training=tokenize(args.worker,source,train_raw,args.calibration_max_tokens,args.chunk)
     validation=tokenize(args.worker,source,eval_raw,args.calibration_max_tokens,args.chunk)
+    device=torch.device(args.calibration_device)
+    model_dtype=torch.float32
+    if device.type=="cuda":
+        model_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     try:
         model=AutoModelForCausalLM.from_pretrained(str(source.parent),
-            gguf_file=source.name,local_files_only=True,dtype=torch.float32)
+            gguf_file=source.name,local_files_only=True,dtype=model_dtype)
     except (OSError,ValueError,NotImplementedError,KeyError) as error:
         raise TorchBackendUnavailable(f"the installed training backend cannot load {source.name}: {error}") from error
-    device=torch.device(args.calibration_device)
     model=model.to(device).requires_grad_(False).eval()
     embeddings=model.get_input_embeddings().weight
     indices=torch.linspace(0,len(embeddings)-1,min(512,len(embeddings)),device=embeddings.device).long()

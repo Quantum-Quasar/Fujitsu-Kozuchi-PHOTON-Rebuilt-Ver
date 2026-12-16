@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         offset = row["prompt_tokens"]
         prompt_embeds = embeds[:offset]
         soft = encoder.encode_chunks(prompt_embeds.float()[None]).to(dtype=embeds.dtype)[0]
-        live = embeds[offset - min(args.chunk, offset):]
+        live = embeds[offset - min(args.chunk, offset):offset]
         conditioned = injector(soft[None], live[None])[0]
         return ids, embeds, offset, prompt_embeds, soft, conditioned
 
