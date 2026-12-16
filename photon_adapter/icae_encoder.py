@@ -24,6 +24,36 @@ def _require_torch():
         raise ImportError(f"icae_encoder requires torch ({_IMPORT_ERROR})") from _IMPORT_ERROR
 
 
+def shallow_copy_kv(past_key_values):
+    """Return a fresh DynamicCache/tuple sharing the same (k, v) tensors (zero GPU copy).
+
+    Prevents HuggingFace ``DynamicCache.update()`` from mutating a shared cache in-place
+    across multiple ``decode_frozen`` calls in the same training step.
+    """
+    if past_key_values is None:
+        return None
+    rope_offset = getattr(past_key_values, "_photon_rope_offset", None)
+    if hasattr(past_key_values, "key_cache") and hasattr(past_key_values, "value_cache"):
+        from transformers import DynamicCache
+
+        copied = DynamicCache()
+        copied.key_cache = list(past_key_values.key_cache)
+        copied.value_cache = list(past_key_values.value_cache)
+        if hasattr(past_key_values, "_seen_tokens"):
+            copied._seen_tokens = past_key_values._seen_tokens
+        if rope_offset is not None:
+            copied._photon_rope_offset = rope_offset
+        return copied
+    if hasattr(past_key_values, "to_legacy_cache"):
+        from transformers import DynamicCache
+
+        copied = DynamicCache.from_legacy_cache(past_key_values.to_legacy_cache())
+        if rope_offset is not None:
+            copied._photon_rope_offset = rope_offset
+        return copied
+    return tuple(past_key_values)
+
+
 if nn is not None:
 
     class ICAEEncoder(nn.Module):
@@ -71,8 +101,9 @@ if nn is not None:
             inputs = self._memory_inputs(context_embeds)
             set_lora_enabled(self.lora_modules, True)
             # Encoder path: LoRA on; gradients flow into LoRA + memory embeddings.
+            # .contiguous() releases the S_doc prefix hidden-state storage (~85-90% VRAM).
             hidden = self.model.model(inputs_embeds=inputs, use_cache=False).last_hidden_state
-            return hidden[:, -self.soft_tokens :, :]
+            return hidden[:, -self.soft_tokens :, :].contiguous()
 
         def encode_kv(self, context_embeds: "torch.Tensor"):
             """Return (past_kv_memory_only, memory_hidden) for KV injection decode."""
@@ -81,7 +112,15 @@ if nn is not None:
             # Use the backbone so we get last_hidden_state + past_key_values together.
             out = self.model.model(inputs_embeds=inputs, use_cache=True)
             past = keep_last_kv(out.past_key_values, self.soft_tokens)
-            memory = out.last_hidden_state[:, -self.soft_tokens :, :]
+            # Record original context length so decode_frozen can assign positive causal
+            # RoPE positions (L + K, ...) rather than negative relative distances (K - L).
+            try:
+                past._photon_rope_offset = int(context_embeds.shape[1])
+            except AttributeError:
+                pass
+            # KV mode only reads memory.shape/dtype in ae_prefix/qa_prefix; detaching and
+            # making contiguous avoids pinning the full last_hidden_state autograd graph.
+            memory = out.last_hidden_state[:, -self.soft_tokens :, :].detach().contiguous()
             return past, memory
 
         def ae_prefix(self, memory: "torch.Tensor") -> "torch.Tensor":
@@ -104,15 +143,45 @@ if nn is not None:
             inputs_embeds: "torch.Tensor",
             lora_modules: list | None = None,
             past_key_values=None,
+            logits_to_keep: int | None = None,
+            position_ids=None,
         ) -> "torch.Tensor":
             """Run the frozen decoder; disable LoRA so slots stay decoder-compatible."""
             if lora_modules is not None:
                 set_lora_enabled(lora_modules, False)
-            return model(
-                inputs_embeds=inputs_embeds,
-                past_key_values=past_key_values,
-                use_cache=False,
-            ).logits
+            if past_key_values is not None:
+                past_key_values = shallow_copy_kv(past_key_values)
+                rope_offset = getattr(past_key_values, "_photon_rope_offset", None)
+                if position_ids is None and rope_offset is not None and rope_offset > 0:
+                    past_len = (
+                        past_key_values.get_seq_length()
+                        if hasattr(past_key_values, "get_seq_length")
+                        else 0
+                    )
+                    seq_len = inputs_embeds.shape[1]
+                    start = int(rope_offset) + int(past_len)
+                    position_ids = torch.arange(
+                        start, start + seq_len, device=inputs_embeds.device, dtype=torch.long
+                    ).unsqueeze(0).expand(inputs_embeds.shape[0], -1)
+            kwargs = {
+                "inputs_embeds": inputs_embeds,
+                "past_key_values": past_key_values,
+                "use_cache": False,
+            }
+            if position_ids is not None:
+                kwargs["position_ids"] = position_ids
+            if logits_to_keep is not None and hasattr(model, "model") and hasattr(model, "lm_head"):
+                try:
+                    hidden = model.model(**kwargs).last_hidden_state
+                except TypeError:
+                    kwargs.pop("position_ids", None)
+                    hidden = model.model(**kwargs).last_hidden_state
+                return model.lm_head(hidden[:, -logits_to_keep:, :])
+            try:
+                return model(**kwargs).logits
+            except TypeError:
+                kwargs.pop("position_ids", None)
+                return model(**kwargs).logits
 
 else:  # pragma: no cover
 
