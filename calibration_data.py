@@ -25,6 +25,63 @@ def examples(file):
     return rows
 
 
+class TokenizerSession:
+    """Persistent `tokenize-portable` worker that avoids reloading GGUF vocab per batch."""
+
+    def __init__(self, worker, source):
+        self.worker = Path(worker).resolve()
+        self.source = str(source)
+        self._proc = None
+
+    def __enter__(self):
+        self._proc = subprocess.Popen(
+            [str(self.worker), "tokenize-portable", self.source],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            bufsize=1,
+            env=dict(os.environ, CUDA_VISIBLE_DEVICES=""),
+        )
+        return self
+
+    def encode(self, rows):
+        if self._proc is None:
+            raise RuntimeError("TokenizerSession must be used as a context manager")
+        if not rows:
+            return []
+        payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+        try:
+            self._proc.stdin.write(payload)
+            self._proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        encoded = []
+        for _ in rows:
+            line = self._proc.stdout.readline()
+            if not line:
+                err = self._proc.stderr.read().strip().splitlines()
+                raise ValueError(err[-1] if err else "tokenizer returned an incomplete calibration batch")
+            encoded.append(json.loads(line))
+        return encoded
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._proc is not None:
+            try:
+                if self._proc.stdin and not self._proc.stdin.closed:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait()
+            finally:
+                self._proc = None
+
+
 def encode_examples(worker, source, rows):
     raw = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
     call = subprocess.run([str(worker.resolve()), "tokenize-portable", str(source)],
@@ -38,12 +95,25 @@ def encode_examples(worker, source, rows):
     return encoded
 
 
-def tokenize(worker, source, rows, maximum, chunk):
-    encoded = encode_examples(worker, source, rows)
+def _validate_encoded(encoded, maximum, chunk):
     if any(
             not chunk <= row["prompt_tokens"] < len(row["ids"]) <= maximum for row in encoded):
         raise ValueError("every calibration prompt must reach its first chunk and fit the token budget")
     return encoded
+
+
+def tokenize(worker, source, rows, maximum, chunk):
+    return _validate_encoded(encode_examples(worker, source, rows), maximum, chunk)
+
+
+def tokenize_pair(worker, source, train_rows, eval_rows, maximum, chunk):
+    """Tokenize train and validation splits in a single worker invocation."""
+    combined = encode_examples(worker, source, list(train_rows) + list(eval_rows))
+    split = len(train_rows)
+    return (
+        _validate_encoded(combined[:split], maximum, chunk),
+        _validate_encoded(combined[split:], maximum, chunk),
+    )
 
 
 def write_sidecar(path, source, config, audit, tensors):

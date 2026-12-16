@@ -135,13 +135,22 @@ def metadata(weights):
     return reader,info
 
 
-def find_sidecar(source,explicit,directories,required_mtp_steps=0, salience_heads=None, nonlinear_mlp=None):
+_MAX_SIDECAR_BYTES = 512 * 1024 * 1024  # HierGen sidecars are compact F32 adapter files, never multi-GB base models.
+
+
+def find_sidecar(source,explicit,directories,required_mtp_steps=0, salience_heads=None, nonlinear_mlp=None, source_path=None):
     if explicit is not None:
         return explicit.resolve()
+    skip_source = Path(source_path).resolve() if source_path is not None else None
     matched=[]
     for directory in sorted({p.resolve() for p in directories}):
         for path in sorted(directory.glob("*.gguf")):
+            resolved = path.resolve()
+            if skip_source is not None and resolved == skip_source:
+                continue
             try:
+                if resolved.stat().st_size > _MAX_SIDECAR_BYTES:
+                    continue
                 _,info=metadata(path)
             except (ValueError,OSError,TypeError,OverflowError):
                 continue
@@ -215,21 +224,30 @@ def convert(args):
 
 def convert_source(args,source_path,layout):
     from bundle import pack
-    source_hash=digest(source_path)
-    heads=getattr(args,"salience_heads",None)
-    nonlinear=getattr(args,"nonlinear_mlp",None)
-    # Auto-selection should not silently activate optional experimental formats.
-    sidecar=find_sidecar(source_hash,args.sidecar,args.sidecar_dir,getattr(args,"mtp_steps",0),
-                         heads or 1, bool(nonlinear))
-    check=subprocess.run([str(args.worker.resolve()),"check-portable",str(source_path)],
-                         encoding="utf-8",capture_output=True,check=False,timeout=240,
-                         env=dict(os.environ,CUDA_VISIBLE_DEVICES=""))
-    if check.returncode:
-        errors=check.stderr.rstrip().splitlines()
+    # Overlap native compatibility check with multi-GB SHA-256 hashing and sidecar discovery.
+    check_proc=subprocess.Popen(
+        [str(args.worker.resolve()),"check-portable",str(source_path)],
+        encoding="utf-8",stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+        env=dict(os.environ,CUDA_VISIBLE_DEVICES=""),
+    )
+    try:
+        source_hash=digest(source_path)
+        heads=getattr(args,"salience_heads",None)
+        nonlinear=getattr(args,"nonlinear_mlp",None)
+        # Auto-selection should not silently activate optional experimental formats.
+        sidecar=find_sidecar(source_hash,args.sidecar,args.sidecar_dir,getattr(args,"mtp_steps",0),
+                             heads or 1, bool(nonlinear), source_path=source_path)
+        stdout,stderr=check_proc.communicate(timeout=240)
+    except BaseException:
+        check_proc.kill()
+        check_proc.wait()
+        raise
+    if check_proc.returncode:
+        errors=stderr.rstrip().splitlines()
         reason=next((line for line in reversed(errors) if "error loading model:" in line),
                     errors[-1] if errors else "native compatibility check failed")
         raise ValueError(reason)
-    parity=json.loads(check.stdout)
+    parity=json.loads(stdout)
     with tempfile.TemporaryDirectory() as temporary:
         calibration=None
         if sidecar is None:
@@ -291,7 +309,7 @@ def calibrate(args,source,source_hash,sidecar,parity):
 
 def auto_corpus(directory,chunk,maximum,worker,source):
     import random
-    from calibration_data import encode_examples
+    from calibration_data import TokenizerSession
 
     rng=random.Random(1778)
     codes=[]
@@ -319,33 +337,34 @@ def auto_corpus(directory,chunk,maximum,worker,source):
         raise ValueError("automatic calibration requires a chunk of 4–2048 tokens and room for its answer")
     low,high=0,chunk
     lines=chunk//5+2
-    while low<=high:
-        rows=[]
-        for index,code in enumerate(codes):
-            fact_fmt,filler_fmt,question=templates[(index+index//3)%len(templates)]
-            slot=index%3
-            if slot==0:
-                before=0
-            elif slot==1:
-                before=lines//2
+    with TokenizerSession(worker,source) as tok_session:
+        while low<=high:
+            rows=[]
+            for index,code in enumerate(codes):
+                fact_fmt,filler_fmt,question=templates[(index+index//3)%len(templates)]
+                slot=index%3
+                if slot==0:
+                    before=0
+                elif slot==1:
+                    before=lines//2
+                else:
+                    before=lines-(lines//4)
+                head="".join(filler_fmt.format(i=i) for i in range(before))
+                tail="".join(filler_fmt.format(i=i) for i in range(before,lines))
+                rows.append({"prompt":head+fact_fmt.format(code=code)+tail+question,
+                             "response":f"{code}.\n"})
+            encoded=tok_session.encode(rows)
+            if any(len(row["ids"])>maximum for row in encoded):
+                high=lines-1
+            elif any(row["prompt_tokens"]<chunk for row in encoded):
+                low=lines+1
             else:
-                before=lines-(lines//4)
-            head="".join(filler_fmt.format(i=i) for i in range(before))
-            tail="".join(filler_fmt.format(i=i) for i in range(before,lines))
-            rows.append({"prompt":head+fact_fmt.format(code=code)+tail+question,
-                         "response":f"{code}.\n"})
-        encoded=encode_examples(worker,source,rows)
-        if any(len(row["ids"])>maximum for row in encoded):
-            high=lines-1
-        elif any(row["prompt_tokens"]<chunk for row in encoded):
-            low=lines+1
+                break
+            lines=(low+high)//2
         else:
-            break
-        lines=(low+high)//2
-    else:
-        raise ValueError(f"automatic calibration examples cannot fit chunk {chunk} "
-                         f"and token budget {maximum}; supply --train and --validation "
-                         "or adjust the calibration dimensions")
+            raise ValueError(f"automatic calibration examples cannot fit chunk {chunk} "
+                             f"and token budget {maximum}; supply --train and --validation "
+                             "or adjust the calibration dimensions")
 
     for split,batch in (("train",rows[:8]),("validation",rows[8:])):
         with (directory/(split+".jsonl")).open("w",encoding="utf-8") as stream:

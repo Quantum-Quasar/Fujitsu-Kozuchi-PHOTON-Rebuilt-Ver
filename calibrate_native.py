@@ -9,7 +9,7 @@ import tempfile
 from gguf import GGUFReader, dequantize
 import numpy as np
 
-from calibration_data import examples, tokenize, write_sidecar
+from calibration_data import examples, tokenize_pair, write_sidecar
 from converter import digest
 
 
@@ -48,8 +48,8 @@ def train(args, source, source_sha, output):
     train_rows, eval_rows = examples(args.train), examples(args.validation)
     if {row["prompt"] for row in train_rows} & {row["prompt"] for row in eval_rows}:
         raise ValueError("the calibration and validation prompts must be distinct")
-    training = tokenize(args.worker, source, train_rows, args.calibration_max_tokens, chunk)
-    validation = tokenize(args.worker, source, eval_rows, args.calibration_max_tokens, chunk)
+    training, validation = tokenize_pair(args.worker, source, train_rows, eval_rows,
+                                         args.calibration_max_tokens, chunk)
     validation_target_tokens = sum(len(row["ids"]) - row["prompt_tokens"] for row in validation)
     table = next(tensor for tensor in GGUFReader(source).tensors if tensor.name == "token_embd.weight")
     width = int(table.shape[0])
@@ -96,8 +96,14 @@ def train(args, source, source_sha, output):
                               stderr=errors, encoding="utf-8", env=env) as engine:
             validation_audits = {}
             serving_latent_peaks = {}
+            train_scores = {}
 
             def score(point, rows, *, prefix_policy="experimental"):
+                if rows is training and prefix_policy == "experimental":
+                    key = tuple(round(float(v), 7) for v in point)
+                    cached = train_scores.get(key)
+                    if cached is not None:
+                        return cached
                 path.unlink(missing_ok=True)
                 write_sidecar(path, source_sha, config, {}, parameters(*point))
                 request = {"hierarchy": {**config, "source_sha256": source_sha, "weights": str(path)},
@@ -123,6 +129,8 @@ def train(args, source, source_sha, output):
                     return nll
                 if rows is validation:
                     validation_audits[point] = latent_serving_audit(result)
+                elif rows is training and prefix_policy == "experimental":
+                    train_scores[tuple(round(float(v), 7) for v in point)] = result["nll"]
                 return result["nll"]
 
             baseline = (0.0, 1.0, 1.0)

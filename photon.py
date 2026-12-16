@@ -99,6 +99,9 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
         try:
             proc.stdin.write(json.dumps(config,ensure_ascii=False)+"\n")
             proc.stdin.flush()
+            # Overlap Python GGUF template parsing/Jinja compilation with C++ model load.
+            if render is None:
+                render=chat_template(Path(config["source"]["path"]))
             first=proc.stdout.readline()
             ready = json.loads(first) if first else {}
             if not ready.get("ready"):
@@ -187,8 +190,7 @@ def chat_command(argv):
     args=parser.parse_args(argv)
     require_gpu(parser,args)
     config=resolve(args.bundle,args.bundle_cache,verify_cache=args.verify_cache)
-    render=chat_template(Path(config["source"]["path"]))
-    chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
+    chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,None,
          gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill)
     return 0
 
