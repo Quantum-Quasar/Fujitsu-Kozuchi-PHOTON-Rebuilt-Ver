@@ -69,7 +69,6 @@ static void photon_row_transfer(ggml_backend_buffer_t b, const ggml_tensor * t,
         auto * mem = static_cast<char *>(host) + begin-offset;
         CUDA_CHECK(cudaMemcpy(upload ? gpu : mem, upload ? mem : gpu, end-begin,
                               upload ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost));
-        if (upload) CUDA_CHECK(cudaDeviceSynchronize());
     }
 }
 static void photon_row_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * p, size_t o, size_t n) {

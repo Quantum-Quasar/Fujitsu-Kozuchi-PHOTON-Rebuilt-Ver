@@ -254,10 +254,30 @@ static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & wei
     };
 
     const int complete = static_cast<int>(prompt.size()) / fine.chunk;
-    for (int offset = 0; offset < complete * fine.chunk; ++offset) {
-        raw.push_back(weights.normalized_embedding(prompt[offset]));
-        if (raw.size() == static_cast<size_t>(fine.chunk)) {
-            encode_chunk();
+    if (!upper && complete > 0) {
+        constexpr int prefill_batch = 128;
+        Rows latent_batch;
+        latent_batch.reserve(std::min(complete, prefill_batch));
+        for (int c = 0; c < complete; ++c) {
+            raw.clear();
+            raw.reserve(static_cast<size_t>(fine.chunk));
+            const int base = c * fine.chunk;
+            for (int k = 0; k < fine.chunk; ++k) {
+                raw.push_back(weights.normalized_embedding(prompt[base + k]));
+            }
+            latent_batch.push_back(fine.compress(raw));
+            if (c + 1 == complete || static_cast<int>(latent_batch.size()) == prefill_batch) {
+                fine_encoder.prefill_latents(latent_batch, c + 1 == complete);
+                latent_batch.clear();
+            }
+        }
+        raw.clear();
+    } else {
+        for (int offset = 0; offset < complete * fine.chunk; ++offset) {
+            raw.push_back(weights.normalized_embedding(prompt[offset]));
+            if (raw.size() == static_cast<size_t>(fine.chunk)) {
+                encode_chunk();
+            }
         }
     }
     if (upper) {
