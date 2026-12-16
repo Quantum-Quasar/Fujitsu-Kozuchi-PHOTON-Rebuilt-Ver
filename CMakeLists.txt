@@ -15,8 +15,19 @@ set(LLAMA_BUILD_TESTS OFF CACHE BOOL "")
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "")
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "")
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "")
-set(GGML_NATIVE OFF CACHE BOOL "")
+set(GGML_NATIVE ON CACHE BOOL "Enable host SIMD instructions (override with -DGGML_NATIVE=OFF for portable builds)")
 set(GGML_OPENMP OFF CACHE BOOL "")
+
+if(MSVC)
+    # Enable multi-processor compilation across llama.cpp and ggml-cpu translation units.
+    add_compile_options(/MP)
+endif()
+
+include(CheckIPOSupported)
+check_ipo_supported(RESULT _shino_ipo_supported)
+if(_shino_ipo_supported)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 
 add_subdirectory("${SHINO_LLAMA_SOURCE}" llama EXCLUDE_FROM_ALL)
 

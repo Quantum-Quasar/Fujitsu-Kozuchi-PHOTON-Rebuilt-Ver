@@ -7,15 +7,19 @@
 using Clock = std::chrono::steady_clock;
 struct Memory { std::mutex lock; double mib = 0; int previous = 0; };
 static void log_line(enum ggml_log_level, const char * line, void * data) {
-    auto & state = *static_cast<Memory *>(data);
     std::string_view view(line);
-    std::lock_guard<std::mutex> lock(state.lock);
     auto at = view.find("KV buffer size =");
     if (at == std::string_view::npos || view.find("CUDA") == std::string_view::npos) return;
     double size = 0;
-    if (std::sscanf(line + at, "KV buffer size = %lf", &size) == 1) state.mib += size;
+    if (std::sscanf(line + at, "KV buffer size = %lf", &size) == 1) {
+        auto & state = *static_cast<Memory *>(data);
+        std::lock_guard<std::mutex> lock(state.lock);
+        state.mib += size;
+    }
 }
 int main(int argc, char ** argv) {
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
     try {
         require(argc == 2, "manifest required");
         llama_backend_init();
@@ -36,7 +40,7 @@ int main(int argc, char ** argv) {
                 try {
                     const auto item = json::parse(line);
                     if (item.value("count_only", false)) {
-                        const auto text = item.at("prompt").get<std::string>();
+                        const auto & text = item.at("prompt").get_ref<const std::string &>();
                         auto count = -llama_tokenize(vocab, text.data(), text.size(), nullptr, 0, true, true);
                         require(count > 0, "invalid token count");
                         write_json({{"token_count", count}});
@@ -44,7 +48,8 @@ int main(int argc, char ** argv) {
                     }
                     const int requested = item.at("budget");
                     require(requested > 0 && requested < 65536, "bad budget");
-                    const auto prompt = tokenize(runtime.get(), item.at("prompt").get<std::string>(), 65536-requested);
+                    const auto & prompt_text = item.at("prompt").get_ref<const std::string &>();
+                    const auto prompt = tokenize(runtime.get(), prompt_text, 65536-requested);
                     const bool reference = item.at("reference");
                     auto boundary = normal_boundary;
                     boundary.fixed_length = item.value("fixed_length", false);
@@ -53,13 +58,19 @@ int main(int argc, char ** argv) {
                         fingerprint ^= static_cast<uint32_t>(id);
                         fingerprint *= 1099511628211ull;
                     }
-                    memory.mib = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(memory.lock);
+                        memory.mib = 0;
+                    }
                     const auto start = Clock::now();
                     double first = -1;
                     const TokenObserver progress = [&](const auto & tokens) {
-                        const double sec = std::chrono::duration<double>(Clock::now()-start).count();
-                        if (first < 0) first = sec;
-                        if (tokens.size()%1024==0) write_json({{"progress",tokens.size()},{"seconds",sec}});
+                        const size_t n = tokens.size();
+                        if (__builtin_expect(first < 0 || (n & 1023) == 0, 0)) {
+                            const double sec = std::chrono::duration<double>(Clock::now()-start).count();
+                            if (first < 0) first = sec;
+                            if ((n & 1023) == 0) write_json({{"progress",n},{"seconds",sec}});
+                        }
                         return true;
                     };
                     auto result = reference
@@ -70,7 +81,10 @@ int main(int argc, char ** argv) {
                     result["input_tokens"] = prompt.size();
                     result["input_id_fingerprint"] = fingerprint;
                     result["output_tokens"] = result.at("tokens").size();
-                    result["kv_allocations_mib_sum"] = memory.mib;
+                    {
+                        std::lock_guard<std::mutex> lock(memory.lock);
+                        result["kv_allocations_mib_sum"] = memory.mib;
+                    }
                     write_json(result);
                 } catch(const std::exception & e) { write_json({{"error",e.what()}}); }
             }
