@@ -1,12 +1,13 @@
 """SSH + Slurm backend for external HPC (Fugaku-class clusters included via config).
 
-Requires OpenSSH client (`ssh`, `scp`) on PATH. Never embeds credentials.
+Requires OpenSSH client (`ssh`) on PATH. Never embeds credentials.
 Dry-run mode writes a local sbatch script and returns DRY_RUN without connecting.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shlex
 import subprocess
@@ -33,14 +34,34 @@ class SlurmSSHBackend(Backend):
         if not self.ssh.host or not self.ssh.user:
             raise RuntimeError("ssh.host and ssh.user are required for slurm_ssh")
         cmd = ["ssh", "-p", str(self.ssh.port), "-o", "BatchMode=yes"]
+        if os.name != "nt":
+            ctrl = str(self.staging / "ctrl-%r@%h:%p")
+            cmd.extend([
+                "-o", "ControlMaster=auto",
+                "-o", f"ControlPath={ctrl}",
+                "-o", "ControlPersist=300",
+            ])
         if self.ssh.identity_file:
             cmd.extend(["-i", self.ssh.identity_file])
         cmd.append(f"{self.ssh.user}@{self.ssh.host}")
         return cmd
 
-    def _run_ssh(self, remote_command: str, check: bool = True) -> subprocess.CompletedProcess:
+    def _run_ssh(
+        self,
+        remote_command: str,
+        check: bool = True,
+        *,
+        stdin_text: str | None = None,
+    ) -> subprocess.CompletedProcess:
         cmd = self._ssh_base() + [remote_command]
-        return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=20)
+        return subprocess.run(
+            cmd,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=check,
+            timeout=20,
+        )
 
     def render_sbatch(self, spec: JobSpec) -> str:
         lines = [
@@ -91,15 +112,15 @@ class SlurmSSHBackend(Backend):
             self._local[handle.job_id] = handle
             return handle
 
+        # Collapse mkdir + scp + sbatch into a single multiplexed SSH round-trip.
         remote_dir = self.ssh.remote_workdir.rstrip("/") + f"/{spec.name}"
-        self._run_ssh(f"mkdir -p {shlex.quote(remote_dir)}")
-        scp = ["scp", "-P", str(self.ssh.port)]
-        if self.ssh.identity_file:
-            scp.extend(["-i", self.ssh.identity_file])
         remote_script = f"{remote_dir}/job.sbatch"
-        scp.extend([str(local), f"{self.ssh.user}@{self.ssh.host}:{remote_script}"])
-        subprocess.run(scp, capture_output=True, text=True, check=True)
-        result = self._run_ssh(f"cd {shlex.quote(remote_dir)} && sbatch job.sbatch")
+        remote_cmd = (
+            f"mkdir -p {shlex.quote(remote_dir)} && "
+            f"cat > {shlex.quote(remote_script)} && "
+            f"cd {shlex.quote(remote_dir)} && sbatch job.sbatch"
+        )
+        result = self._run_ssh(remote_cmd, stdin_text=script)
         match = SBATCH_RE.search(result.stdout)
         if not match:
             raise RuntimeError(f"sbatch failed: stdout={result.stdout!r} stderr={result.stderr!r}")
@@ -136,37 +157,37 @@ class SlurmSSHBackend(Backend):
         if handle.state not in {JobState.PENDING, JobState.RUNNING}:
             return handle
         job_id = shlex.quote(handle.job_id)
-        queue = self._probe(f"squeue -j {job_id} -h -o '%T'")
-        if queue is not None and queue.returncode == 0:
-            names = {self._state_name(line) for line in queue.stdout.splitlines() if line.strip()}
-            if names & self._running:
-                return self._transition(handle, JobState.RUNNING)
-            if names & self._pending:
-                return self._transition(handle, JobState.PENDING)
-
-        # A job disappearing from squeue (including on SSH failure) is not success.
-        # Accounting can lag. Match the allocation itself, never a .batch/.extern step.
-        accounting = self._probe(
-            f"sacct -X -n -P -j {job_id} -o JobIDRaw,State%40,ExitCode"
+        # Run squeue with inline sacct fallback in a single SSH round-trip.
+        probe_cmd = (
+            f"out=$(squeue -j {job_id} -h -o '%T' 2>/dev/null); "
+            f"if [ -n \"$out\" ]; then printf 'Q\\n%s\\n' \"$out\"; "
+            f"else printf 'A\\n'; sacct -X -n -P -j {job_id} -o JobIDRaw,State%40,ExitCode; fi"
         )
-        if accounting is not None and accounting.returncode == 0:
-            rows = [tuple(part.strip() for part in line.split("|")[:3])
-                    for line in accounting.stdout.splitlines()]
-            exact = [row for row in rows if len(row) == 3 and row[0] == handle.job_id]
-            if len(set(exact)) == 1:
-                _, raw_state, exit_code = exact[0]
-                name = self._state_name(raw_state)
-                if name == "COMPLETED" and re.fullmatch(r"[0-9]+:[0-9]+", exit_code):
-                    target = JobState.COMPLETED if exit_code == "0:0" else JobState.FAILED
-                    return self._transition(handle, target)
-                if name in {"CA", "CANCELLED"}:
-                    return self._transition(handle, JobState.CANCELLED)
-                if name in self._failed:
-                    return self._transition(handle, JobState.FAILED)
-                if name in self._pending | self._running:
-                    # Accounting may still show the pre-disappearance state; retry
-                    # without resetting the consecutive missing-queue count.
-                    handle.state = JobState.RUNNING if name in self._running else JobState.PENDING
+        probe = self._probe(probe_cmd)
+        if probe is not None and probe.returncode == 0:
+            lines = probe.stdout.splitlines()
+            if lines and lines[0] == "Q":
+                names = {self._state_name(line) for line in lines[1:] if line.strip()}
+                if names & self._running:
+                    return self._transition(handle, JobState.RUNNING)
+                if names & self._pending:
+                    return self._transition(handle, JobState.PENDING)
+            elif lines and lines[0] == "A":
+                rows = [tuple(part.strip() for part in line.split("|")[:3])
+                        for line in lines[1:]]
+                exact = [row for row in rows if len(row) == 3 and row[0] == handle.job_id]
+                if len(set(exact)) == 1:
+                    _, raw_state, exit_code = exact[0]
+                    name = self._state_name(raw_state)
+                    if name == "COMPLETED" and re.fullmatch(r"[0-9]+:[0-9]+", exit_code):
+                        target = JobState.COMPLETED if exit_code == "0:0" else JobState.FAILED
+                        return self._transition(handle, target)
+                    if name in {"CA", "CANCELLED"}:
+                        return self._transition(handle, JobState.CANCELLED)
+                    if name in self._failed:
+                        return self._transition(handle, JobState.FAILED)
+                    if name in self._pending | self._running:
+                        handle.state = JobState.RUNNING if name in self._running else JobState.PENDING
 
         missed = self._missing_status.get(handle.job_id, 0) + 1
         self._missing_status[handle.job_id] = missed
@@ -175,7 +196,15 @@ class SlurmSSHBackend(Backend):
         return handle
 
     def wait(self, handle: JobHandle, poll_seconds: float = 2.0) -> JobResult:
-        return super().wait(handle, poll_seconds=poll_seconds)
+        # Capped exponential backoff (2s -> 3.2s -> ... -> 30s) avoids slurmctld rate limits.
+        current = handle
+        delay = max(0.05, float(poll_seconds))
+        max_delay = max(delay, 30.0)
+        while current.state in {JobState.PENDING, JobState.RUNNING}:
+            time.sleep(delay)
+            current = self.poll(current)
+            delay = min(max_delay, delay * 1.6)
+        return self.collect(current)
 
     def collect(self, handle: JobHandle) -> JobResult:
         if handle.state == JobState.DRY_RUN:

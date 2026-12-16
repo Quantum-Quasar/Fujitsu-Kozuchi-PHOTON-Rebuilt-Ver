@@ -1,7 +1,6 @@
 """Researcher agent: hypothesize → plan → submit via backend → interpret → next."""
 from __future__ import annotations
 
-import json
 import math
 import random
 from dataclasses import dataclass
@@ -12,6 +11,11 @@ from hpc_agent.backends import JobSpec, JobState, build_backend
 from hpc_agent.config import HPCConfig
 from hpc_agent.guardrails import GuardrailError, Guardrails
 from hpc_agent.history import TrialHistory, TrialRecord
+
+
+_PHI = (1.0 + math.sqrt(5.0)) / 2.0
+_INVPHI = (math.sqrt(5.0) - 1.0) / 2.0   # ~0.6180339887
+_INVPHI2 = (3.0 - math.sqrt(5.0)) / 2.0  # ~0.3819660113
 
 
 @dataclass
@@ -30,8 +34,8 @@ class ResearcherAgent:
     """Autonomous experimentation loop over an HPC backend.
 
     Decision policy (compute-poor default):
-    - Start near mid-range of [param_low, param_high]
-    - After each residual observation, take a 1D golden-section / ternary step
+    - Maintain a bracketed 1D golden-section search over [param_low, param_high]
+    - Shrink the bracket by phi^-1 (~0.618) per observation instead of an O(1/t) walk
     - Keep full trial history for long-context (PHOTON) consumers
     """
 
@@ -41,27 +45,55 @@ class ResearcherAgent:
         self.backend = build_backend(config.backend, config)
         self.history = TrialHistory(Path(config.history_path))
         self.rng = random.Random(config.seed)
+        # Golden-section bracket state
+        self._a = float(config.param_low)
+        self._b = float(config.param_high)
+        self._c: float | None = None
+        self._d: float | None = None
+        self._yc: float | None = None
+        self._yd: float | None = None
+        self._pending_side: str | None = None
+
+    def _observe_bracket(self, residual: float) -> None:
+        if self._pending_side == "c":
+            self._yc = residual
+        elif self._pending_side == "d":
+            self._yd = residual
+        self._pending_side = None
+        if self._yc is not None and self._yd is not None and self._c is not None and self._d is not None:
+            if self._yc < self._yd:
+                self._b = self._d
+                self._d, self._yd = self._c, self._yc
+                self._c, self._yc = None, None
+            else:
+                self._a = self._c
+                self._c, self._yc = self._d, self._yd
+                self._d, self._yd = None, None
 
     def hypothesize(self, step: int) -> tuple[str, dict[str, Any]]:
-        low, high = self.config.param_low, self.config.param_high
+        target = _PHI
         best = self.history.best("residual", minimize=True)
-        if best is None:
-            k = 0.5 * (low + high)
-            return (
-                f"Initial probe at midpoint of [{low}, {high}] for goal: {self.config.goal}",
-                {"k": k, "target": (1 + math.sqrt(5)) / 2},
-            )
-        # Ternary-search style: shrink bracket toward better residual.
-        k_best = float(best.parameters.get("k", 0.5 * (low + high)))
-        span = max(1e-3, (high - low) / (2 + step))
-        # Alternate left/right probes with light jitter.
-        direction = -1.0 if step % 2 == 0 else 1.0
-        k = min(high, max(low, k_best + direction * span * (0.5 + 0.2 * self.rng.random())))
-        hyp = (
-            f"Given best residual={best.metrics.get('residual'):.6g} at k={k_best:.6g}, "
-            f"probe k={k:.6g} (span={span:.4g}) toward lower residual."
+        if best is not None:
+            target = float(best.parameters.get("target", _PHI))
+
+        h = self._b - self._a
+        if self._c is None:
+            self._c = self._a + _INVPHI2 * h
+            self._pending_side = "c"
+            hyp = f"Golden-section left probe k={self._c:.6g} in [{self._a:.4g}, {self._b:.4g}]"
+            return hyp, {"k": self._c, "target": target}
+        if self._d is None:
+            self._d = self._a + _INVPHI * h
+            self._pending_side = "d"
+            hyp = f"Golden-section right probe k={self._d:.6g} in [{self._a:.4g}, {self._b:.4g}]"
+            return hyp, {"k": self._d, "target": target}
+
+        # Fallback if called without _observe_bracket (e.g. dry-run / unit test)
+        k = 0.5 * (self._a + self._b)
+        return (
+            f"Bracket midpoint probe k={k:.6g} in [{self._a:.4g}, {self._b:.4g}]",
+            {"k": k, "target": target},
         )
-        return hyp, {"k": k, "target": float(best.parameters.get("target", (1 + math.sqrt(5)) / 2))}
 
     def plan_job(self, step: int, hypothesis: str, parameters: dict[str, Any]) -> JobSpec:
         template = "toy_ode" if self.config.backend == "mock" else "generic_sbatch"
@@ -130,6 +162,8 @@ class ResearcherAgent:
                 result = self.backend.wait(handle)
                 ok = result.ok or result.state == JobState.DRY_RUN
                 self.guardrails.on_finish(success=ok)
+                if ok and "residual" in result.metrics:
+                    self._observe_bracket(float(result.metrics["residual"]))
                 notes = self.interpret(result.metrics, parameters) if ok else result.stderr
                 self.history.append(TrialRecord(
                     step=step,
