@@ -9,7 +9,10 @@ need stronger pretraining; 500xCompressor-style KV injection is Phase-3+.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import asdict, dataclass
+from functools import lru_cache
+from typing import Sequence
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,168 @@ class Curriculum:
             "notes": self.notes,
             "stages": [asdict(stage) for stage in self.stages],
         }
+
+    def total_steps(self) -> int:
+        """Total number of training steps across all stages (cached)."""
+        starts, ends, _ = _cached_curriculum_tables(self)
+        return ends[-1] if ends else 0
+
+    def stage_boundaries(self) -> tuple[tuple[int, int], ...]:
+        """Return cached ``(start_step, end_step)`` half-open intervals per stage."""
+        starts, ends, _ = _cached_curriculum_tables(self)
+        return tuple(zip(starts, ends))
+
+    def stage_by_name(self, name: str) -> StageSpec:
+        """O(1) cached lookup of a stage by name."""
+        _, _, by_name = _cached_curriculum_tables(self)
+        if name not in by_name:
+            raise KeyError(f"unknown curriculum stage: {name!r}")
+        return by_name[name]
+
+    def stage_for_step(self, global_step: int) -> tuple[int, StageSpec, int]:
+        """O(log S) cached lookup returning ``(stage_idx, stage_spec, local_step)``."""
+        if global_step < 0:
+            raise ValueError(f"global_step must be >= 0, got {global_step}")
+        starts, ends, _ = _cached_curriculum_tables(self)
+        if not ends:
+            raise ValueError("curriculum has no stages")
+        total = ends[-1]
+        if global_step >= total:
+            raise IndexError(f"global_step {global_step} out of range [0, {total})")
+        # bisect_right on cumulative ends gives the first stage with end > global_step.
+        idx = bisect_right(ends, global_step)
+        return idx, self.stages[idx], global_step - starts[idx]
+
+    def build_index(
+        self,
+        sample_lengths: Sequence[int] | None = None,
+        *,
+        num_samples: int | None = None,
+        pace_by_length: bool = True,
+    ) -> "CachedCurriculumIndex":
+        """Build a pre-sorted, pre-indexed step/sample cache for this curriculum."""
+        return CachedCurriculumIndex(
+            self,
+            sample_lengths=sample_lengths,
+            num_samples=num_samples,
+            pace_by_length=pace_by_length,
+        )
+
+
+@lru_cache(maxsize=128)
+def _cached_curriculum_tables(
+    curriculum: Curriculum,
+) -> tuple[tuple[int, ...], tuple[int, ...], dict[str, StageSpec]]:
+    starts: list[int] = []
+    ends: list[int] = []
+    by_name: dict[str, StageSpec] = {}
+    cursor = 0
+    for stage in curriculum.stages:
+        if stage.steps < 0:
+            raise ValueError(f"stage {stage.name!r} has negative steps: {stage.steps}")
+        starts.append(cursor)
+        cursor += stage.steps
+        ends.append(cursor)
+        by_name[stage.name] = stage
+    return tuple(starts), tuple(ends), by_name
+
+
+class CachedCurriculumIndex:
+    """Precomputed stage boundary and sample order cache for zero-rescan step indexing.
+
+    Precomputes cumulative stage boundaries once and pre-sorts sample indices once
+    (by length/difficulty when ``sample_lengths`` is provided), avoiding per-step
+    linear stage scans and repeated sample sorting during training loops.
+    """
+
+    def __init__(
+        self,
+        curriculum: Curriculum,
+        sample_lengths: Sequence[int] | None = None,
+        *,
+        num_samples: int | None = None,
+        pace_by_length: bool = True,
+    ) -> None:
+        self.curriculum = curriculum
+        starts, ends, by_name = _cached_curriculum_tables(curriculum)
+        self._starts = starts
+        self._ends = ends
+        self._by_name = by_name
+        self.total_steps = ends[-1] if ends else 0
+        self.pace_by_length = pace_by_length
+
+        if sample_lengths is not None:
+            lengths = tuple(int(x) for x in sample_lengths)
+            n = len(lengths)
+            if num_samples is not None and num_samples != n:
+                raise ValueError(f"num_samples ({num_samples}) != len(sample_lengths) ({n})")
+            self._lengths: tuple[int, ...] | None = lengths
+            if pace_by_length and n > 0:
+                # Single upfront sort (stable by original index).
+                self._ordered_indices: tuple[int, ...] = tuple(
+                    sorted(range(n), key=lambda i: lengths[i])
+                )
+            else:
+                self._ordered_indices = tuple(range(n))
+        else:
+            n = 0 if num_samples is None else int(num_samples)
+            if n < 0:
+                raise ValueError("num_samples must be >= 0")
+            self._lengths = None
+            self._ordered_indices = tuple(range(n))
+
+        self.num_samples = len(self._ordered_indices)
+        # Precompute per-stage active sample slice sizes for length-paced progression:
+        # earlier stages draw from the shorter/easier prefix; final stage sees 100%.
+        num_stages = len(curriculum.stages)
+        stage_pool_sizes: list[int] = []
+        for idx in range(num_stages):
+            if self.num_samples == 0:
+                stage_pool_sizes.append(0)
+            elif not pace_by_length or num_stages <= 1:
+                stage_pool_sizes.append(self.num_samples)
+            else:
+                frac = (idx + 1) / num_stages
+                stage_pool_sizes.append(max(1, int(round(self.num_samples * frac))))
+        self._stage_pool_sizes = tuple(stage_pool_sizes)
+        self._sort_count = 1 if (sample_lengths is not None and pace_by_length and self.num_samples > 0) else 0
+
+    @property
+    def sort_count(self) -> int:
+        """Number of times sample ordering was sorted (always <= 1)."""
+        return self._sort_count
+
+    @property
+    def ordered_indices(self) -> tuple[int, ...]:
+        """Cached sample index ordering."""
+        return self._ordered_indices
+
+    def resolve_step(self, global_step: int) -> tuple[int, StageSpec, int]:
+        """O(log S) resolution of ``global_step`` -> ``(stage_idx, stage, local_step)``."""
+        if global_step < 0 or global_step >= self.total_steps:
+            raise IndexError(f"global_step {global_step} out of range [0, {self.total_steps})")
+        idx = bisect_right(self._ends, global_step)
+        return idx, self.curriculum.stages[idx], global_step - self._starts[idx]
+
+    def sample_index_for_step(self, global_step: int) -> int:
+        """O(log S) + O(1) lookup of the training sample index for ``global_step``."""
+        if self.num_samples == 0:
+            raise ValueError("no samples registered in CachedCurriculumIndex")
+        stage_idx, _, local_step = self.resolve_step(global_step)
+        pool_size = self._stage_pool_sizes[stage_idx]
+        return self._ordered_indices[local_step % pool_size]
+
+    def batch_indices_for_step(self, global_step: int, batch_size: int) -> list[int]:
+        """Return ``batch_size`` cached sample indices for ``global_step`` in O(batch_size)."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        if self.num_samples == 0:
+            raise ValueError("no samples registered in CachedCurriculumIndex")
+        stage_idx, _, local_step = self.resolve_step(global_step)
+        pool_size = self._stage_pool_sizes[stage_idx]
+        base = (local_step * batch_size) % pool_size
+        order = self._ordered_indices
+        return [order[(base + offset) % pool_size] for offset in range(batch_size)]
 
 
 def default_curriculum(
@@ -90,6 +255,23 @@ def default_curriculum(
     )
 
 
+@lru_cache(maxsize=512)
+def _recommend_soft_tokens_cached(
+    prompt_tokens: int,
+    ratio: float,
+    minimum: int,
+    maximum: int,
+) -> tuple[int, float, int, float, str | None]:
+    ideal = max(minimum, min(maximum, int((prompt_tokens + ratio - 1) // ratio)))
+    actual_ratio = prompt_tokens / ideal
+    warning = (
+        None
+        if actual_ratio <= 8
+        else "compression >8×; expect detail loss without strong AE pretraining"
+    )
+    return prompt_tokens, ratio, ideal, actual_ratio, warning
+
+
 def recommend_soft_tokens(prompt_tokens: int, ratio: float = 4.0,
                           minimum: int = 16, maximum: int = 256) -> dict:
     """Map prompt length to memory-slot count near the ICAE ~4× sweet spot."""
@@ -97,17 +279,15 @@ def recommend_soft_tokens(prompt_tokens: int, ratio: float = 4.0,
         raise ValueError("prompt_tokens must be positive")
     if ratio < 1:
         raise ValueError("compression ratio must be >= 1")
-    ideal = max(minimum, min(maximum, int((prompt_tokens + ratio - 1) // ratio)))
-    actual_ratio = prompt_tokens / ideal
+    pt, r, ideal, actual_ratio, warning = _recommend_soft_tokens_cached(
+        prompt_tokens, float(ratio), minimum, maximum
+    )
     return {
-        "prompt_tokens": prompt_tokens,
-        "target_ratio": ratio,
+        "prompt_tokens": pt,
+        "target_ratio": r,
         "soft_tokens": ideal,
         "actual_ratio": actual_ratio,
-        "warning": (
-            None if actual_ratio <= 8
-            else "compression >8×; expect detail loss without strong AE pretraining"
-        ),
+        "warning": warning,
     }
 
 
