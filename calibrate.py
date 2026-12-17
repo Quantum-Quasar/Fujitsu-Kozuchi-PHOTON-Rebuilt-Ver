@@ -6,6 +6,24 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import AutoModelForCausalLM
 from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+from photon_adapter.losses import distillm2_contrastive_loss
+
+
+def add_distill_args(parser):
+    """Register optional DistiLLM-2 distillation flags on a calibration CLI parser."""
+    parser.add_argument(
+        "--distill-loss",
+        choices=("kl", "distillm2"),
+        default="kl",
+        help="Distillation loss: standard forward KL or DistiLLM-2 contrastive skew-KL",
+    )
+    parser.add_argument(
+        "--skew-alpha",
+        type=float,
+        default=0.1,
+        help="Skew interpolation alpha in [0, 1) for DistiLLM-2 skew-KL",
+    )
+    return parser
 
 
 class Hierarchy(nn.Module):
@@ -101,7 +119,7 @@ def teacher_targets(model,rows,chunk,tail,device,max_cache_bytes=256<<20):
     return targets
 
 
-def nll(model,hierarchy,row,tail,device,teacher=None):
+def nll(model,hierarchy,row,tail,device,teacher=None,distill_loss="kl",skew_alpha=0.1):
     ids=torch.tensor(row["ids"],device=device)
     with torch.no_grad():
         embeddings=model.get_input_embeddings()(ids)
@@ -135,7 +153,10 @@ def nll(model,hierarchy,row,tail,device,teacher=None):
         if teacher is not None:
             student=all_logits[hierarchy.prefix-1:].float()
             ref=teacher[archived-start_archived:position+count-start_archived].to(device=device,dtype=torch.float32)
-            kl=kl+F.kl_div(F.log_softmax(student,dim=-1),F.log_softmax(ref,dim=-1),log_target=True,reduction="sum")
+            if distill_loss=="distillm2":
+                kl=kl+distillm2_contrastive_loss(student,ref,alpha=skew_alpha,reduction="sum")
+            else:
+                kl=kl+F.kl_div(F.log_softmax(student,dim=-1),F.log_softmax(ref,dim=-1),log_target=True,reduction="sum")
             kl_tokens+=student.shape[0]
         position+=count
         if position<len(ids):
@@ -241,7 +262,8 @@ def cache_mtp_teacher_logits(model,target_h,mask,max_cache_bytes=256<<20):
     return cached
 
 
-def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None):
+def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None,
+                   distill_loss="kl",skew_alpha=0.1):
     draft_h=hierarchy.predict_mtp(h,e)
     # The output head acts independently on each row. Select valid states
     # before projection to avoid materializing vocabulary-sized padded rows.
@@ -254,8 +276,11 @@ def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=N
         else:
             t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
-    kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
-                log_target=True,reduction="batchmean")
+    if distill_loss=="distillm2":
+        kl=distillm2_contrastive_loss(d_flat,t_flat,alpha=skew_alpha,reduction="mean")
+    else:
+        kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
+                    log_target=True,reduction="batchmean")
     ce=F.cross_entropy(d_flat,y_flat)
     with torch.no_grad():
         teacher_top1=t_flat.argmax(-1)
@@ -263,7 +288,8 @@ def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=N
     return kl+0.1*ce,acc
 
 
-def evaluate_mtp(model,hierarchy,samples,batch_size=64,cached_teacher=None):
+def evaluate_mtp(model,hierarchy,samples,batch_size=64,cached_teacher=None,
+                 distill_loss="kl",skew_alpha=0.1):
     h,e,th,tid,mask=samples
     total_loss,total_acc,total_count=0.0,0.0,0
     with torch.no_grad():
@@ -273,19 +299,23 @@ def evaluate_mtp(model,hierarchy,samples,batch_size=64,cached_teacher=None):
             t_slice=cached_teacher[start:end] if cached_teacher is not None else None
             loss,acc=mtp_batch_loss(model,hierarchy,h[start:end],e[start:end],
                                     th[start:end],tid[start:end],mask[start:end],
-                                    cached_teacher=t_slice)
+                                    cached_teacher=t_slice,
+                                    distill_loss=distill_loss,skew_alpha=skew_alpha)
             total_loss+=loss.item()*weight
             total_acc+=acc*weight
             total_count+=weight
     return total_loss/total_count,total_acc/total_count
 
 
-def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
+def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device,
+              distill_loss="kl",skew_alpha=0.1):
     train_samples=collect_mtp_samples(model,hierarchy,training,tail,device)
     val_samples=collect_mtp_samples(model,hierarchy,validation,tail,device)
     train_teacher=cache_mtp_teacher_logits(model,train_samples[2],train_samples[4])
     val_teacher=cache_mtp_teacher_logits(model,val_samples[2],val_samples[4])
-    initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
+    initial_loss,initial_acc=evaluate_mtp(
+        model,hierarchy,val_samples,cached_teacher=val_teacher,
+        distill_loss=distill_loss,skew_alpha=skew_alpha)
     if not np.isfinite(initial_loss):
         raise ValueError("non-finite initial MTP validation loss")
     mtp_params=[hierarchy.mtp_down.weight,hierarchy.mtp_up.weight]
@@ -306,10 +336,12 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
             t_batch=train_teacher[indices.cpu()] if train_teacher is not None else None
             loss,_=mtp_batch_loss(model,hierarchy,h[indices],e[indices],
                                   th[indices],tid[indices],mask[indices],
-                                  cached_teacher=t_batch)
+                                  cached_teacher=t_batch,
+                                  distill_loss=distill_loss,skew_alpha=skew_alpha)
         else:
             loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask,
-                                  cached_teacher=train_teacher)
+                                  cached_teacher=train_teacher,
+                                  distill_loss=distill_loss,skew_alpha=skew_alpha)
         if not torch.isfinite(loss):
             raise ValueError("non-finite MTP calibration loss")
         loss.backward()
@@ -317,7 +349,9 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
         optimizer.step()
         scheduler.step()
         if (step+1)%eval_every==0 or step+1==mtp_steps_total:
-            val_loss,val_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
+            val_loss,val_acc=evaluate_mtp(
+                model,hierarchy,val_samples,cached_teacher=val_teacher,
+                distill_loss=distill_loss,skew_alpha=skew_alpha)
             if np.isfinite(val_loss) and val_loss<best_loss:
                 best_loss,best_acc=val_loss,val_acc
                 best_weights={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()
@@ -351,6 +385,12 @@ def train(args,source,source_sha,path):
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
     salience_heads=getattr(args,"salience_heads",None) or 1
     nonlinear_mlp=bool(getattr(args,"nonlinear_mlp",False))
+    distill_loss=getattr(args,"distill_loss","kl") or "kl"
+    skew_alpha=float(getattr(args,"skew_alpha",0.1))
+    if distill_loss not in ("kl","distillm2"):
+        raise ValueError(f"unsupported distill_loss: {distill_loss!r}")
+    if not (0.0<=skew_alpha<1.0):
+        raise ValueError(f"skew_alpha must be in [0, 1), got {skew_alpha!r}")
     names=("chunk_size","prefix_tokens","rank","prompt_tail_tokens","training_steps")
     config=dict(zip(names,(args.chunk,args.prefix,args.rank,args.tail,args.steps),strict=True))
     if not (4<=args.chunk<=2048 and args.chunk%4==0 and 2<=args.prefix<=32 and
@@ -364,6 +404,9 @@ def train(args,source,source_sha,path):
         config["salience_heads"]=salience_heads
     if nonlinear_mlp:
         config["nonlinear_mlp"]=1
+    if distill_loss!="kl":
+        config["distill_loss"]=distill_loss
+        config["skew_alpha"]=skew_alpha
     torch.set_num_threads(min(4,torch.get_num_threads()))
     torch.manual_seed(42)
     train_raw,eval_raw=examples(args.train),examples(args.validation)
@@ -407,7 +450,8 @@ def train(args,source,source_sha,path):
         optimizer.zero_grad()
         row=training[index%len(training)]
         target=True if teachers is None else teachers[index%len(training)]
-        loss=nll(model,hierarchy,row,args.tail,device,teacher=target)
+        loss=nll(model,hierarchy,row,args.tail,device,teacher=target,
+                 distill_loss=distill_loss,skew_alpha=skew_alpha)
         if not torch.isfinite(loss):raise ValueError("non-finite calibration loss")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(base_params,1.0)
@@ -422,10 +466,14 @@ def train(args,source,source_sha,path):
     after=best_nll
     audit={"validation_nll_initial":before,"validation_nll_final":after,
            "train_examples":len(training),"validation_examples":len(validation),"seed":42}
+    if distill_loss!="kl":
+        audit["distill_loss"]=distill_loss
+        audit["skew_alpha"]=skew_alpha
     if not np.isfinite(after):
         raise ValueError("non-finite held-out calibration metric")
     if mtp_steps>0:
-        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device))
+        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device,
+                               distill_loss=distill_loss,skew_alpha=skew_alpha))
     for label,file in (("train",args.train),("validation",args.validation)):
         with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)

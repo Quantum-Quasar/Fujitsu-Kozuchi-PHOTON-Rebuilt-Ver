@@ -51,6 +51,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fact-ae-weight", type=float, default=0.5,
                         help="Extra AE loss weight on concatenated fact_lines only")
     parser.add_argument("--qa-weight", type=float, default=1.0)
+    parser.add_argument("--distill-loss", choices=("kl", "distillm2"), default="kl",
+                        help="Distillation loss for isolated QA: standard KL or DistiLLM-2 contrastive skew-KL")
+    parser.add_argument("--skew-alpha", type=float, default=0.1,
+                        help="Skew interpolation alpha in [0, 1) for DistiLLM-2 skew-KL")
     parser.add_argument("--digit-oversample", type=int, default=0,
                         help="Repeat short digit-only QA rows this many extra times in the train pool")
     parser.add_argument("--inject", choices=("soft_prompt", "kv"), default="soft_prompt",
@@ -72,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if not (0.0 <= args.skew_alpha < 1.0):
+        raise SystemExit("--skew-alpha must be in [0, 1)")
     curriculum = icae_p0_curriculum(ae_steps=args.ae_steps, qa_steps=args.qa_steps, lr=args.lr)
     train_rows, val_rows = load_split_jsonl(args.train, args.validation)
     if "document" not in train_rows[0]:
@@ -86,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
             "soft_tokens": args.soft_tokens,
             "lora_rank": args.lora_rank,
             "inject": args.inject,
+            "distill_loss": args.distill_loss,
+            "skew_alpha": args.skew_alpha,
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
             "output": str(args.output),
         }
@@ -242,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
             kl = isolated_qa_kl(
                 model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
                 past_key_values=past, student_logits=student_logits,
+                distill_loss=args.distill_loss, skew_alpha=args.skew_alpha,
             )
         win_ids, win_emb = ae_window(row, doc_ids, doc_emb, step_index)
         ae = ae_full_loss(
@@ -365,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
             "lora_alpha": args.lora_alpha,
             "injector": "icae_memory_slots",
             "inject": args.inject,
+            "distill_loss": args.distill_loss,
+            "skew_alpha": args.skew_alpha,
             "compression": compression,
             "curriculum": curriculum.to_dict(),
             "select_by": args.select_by,
@@ -379,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
             "select_by": args.select_by,
             "greedy_limit": args.greedy_limit,
             "inject": args.inject,
+            "distill_loss": args.distill_loss,
+            "skew_alpha": args.skew_alpha,
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
         },
     }

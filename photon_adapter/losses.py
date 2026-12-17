@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 try:
     import torch
@@ -39,6 +40,129 @@ class LossBundle:
             "kl": float(self.kl.detach().item()),
             "consistency": float(self.consistency.detach().item()),
         }
+
+
+def _validate_skew_args(alpha: float, temperature: float, reduction: str) -> None:
+    if not (0.0 <= alpha < 1.0):
+        raise ValueError(f"skew alpha must be in [0, 1), got {alpha!r}")
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature!r}")
+    if reduction not in ("mean", "sum", "none"):
+        raise ValueError(f"unsupported reduction: {reduction!r}")
+
+
+def _reduce_loss(per_token, reduction: str):
+    if reduction == "mean":
+        return per_token.mean()
+    if reduction == "sum":
+        return per_token.sum()
+    return per_token
+
+
+def skew_forward_kl(
+    student_logits,
+    teacher_logits,
+    alpha: float = 0.1,
+    temperature: float = 1.0,
+    reduction: str = "mean",
+):
+    """DistiLLM-2 Skew-Forward-KL: KL(p || alpha*p + (1 - alpha)*q) * T^2.
+
+    Ko et al. (ICML 2025 Oral, arXiv:2503.07067). Bounding the denominator below
+    by alpha * p guarantees strictly finite loss and bounded gradients even when
+    student and teacher supports are disjoint.
+    """
+    _require_torch()
+    _validate_skew_args(alpha, temperature, reduction)
+    s_scaled = student_logits.float() / temperature
+    t_scaled = teacher_logits.float() / temperature
+    log_p = F.log_softmax(t_scaled, dim=-1)
+    log_q = F.log_softmax(s_scaled, dim=-1)
+    if alpha == 0.0:
+        log_m = log_q
+    else:
+        log_m = torch.logaddexp(
+            log_p + math.log(alpha),
+            log_q + math.log(1.0 - alpha),
+        )
+    per_token = (torch.exp(log_p) * (log_p - log_m)).sum(dim=-1).clamp_min(0.0)
+    if temperature != 1.0:
+        per_token = per_token * (temperature * temperature)
+    return _reduce_loss(per_token, reduction)
+
+
+def skew_reverse_kl(
+    student_logits,
+    teacher_logits,
+    alpha: float = 0.1,
+    temperature: float = 1.0,
+    reduction: str = "mean",
+):
+    """DistiLLM-2 Skew-Reverse-KL: KL(q || (1 - alpha)*p + alpha*q) * T^2.
+
+    Ko et al. (ICML 2025 Oral, arXiv:2503.07067). Bounding the denominator below
+    by alpha * q prevents exploding reverse-KL gradients and mode collapse when
+    the student places mass outside teacher support.
+    """
+    _require_torch()
+    _validate_skew_args(alpha, temperature, reduction)
+    s_scaled = student_logits.float() / temperature
+    t_scaled = teacher_logits.float() / temperature
+    log_p = F.log_softmax(t_scaled, dim=-1)
+    log_q = F.log_softmax(s_scaled, dim=-1)
+    if alpha == 0.0:
+        log_m = log_p
+    else:
+        log_m = torch.logaddexp(
+            log_q + math.log(alpha),
+            log_p + math.log(1.0 - alpha),
+        )
+    per_token = (torch.exp(log_q) * (log_q - log_m)).sum(dim=-1).clamp_min(0.0)
+    if temperature != 1.0:
+        per_token = per_token * (temperature * temperature)
+    return _reduce_loss(per_token, reduction)
+
+
+def distillm2_contrastive_loss(
+    student_logits,
+    teacher_logits,
+    student_gen_logits=None,
+    teacher_on_student_logits=None,
+    alpha: float = 0.1,
+    temperature: float = 1.0,
+    forward_weight: float = 0.5,
+    reverse_weight: float = 0.5,
+    reduction: str = "mean",
+):
+    """DistiLLM-2 contrastive distillation loss (Ko et al., ICML 2025 Oral, arXiv:2503.07067).
+
+    Combines Skew-Forward-KL on teacher trajectories with Skew-Reverse-KL on
+    student-generated trajectories to achieve bounded gradient variance while
+    avoiding both mode-averaging and mode-collapse. When student-generated
+    trajectory logits are omitted, evaluates both skew terms on the shared
+    trajectory.
+    """
+    _require_torch()
+    _validate_skew_args(alpha, temperature, reduction)
+    if forward_weight < 0.0 or reverse_weight < 0.0 or (forward_weight + reverse_weight) <= 0.0:
+        raise ValueError("forward_weight and reverse_weight must be non-negative with positive sum")
+    fwd = skew_forward_kl(
+        student_logits,
+        teacher_logits,
+        alpha=alpha,
+        temperature=temperature,
+        reduction=reduction,
+    )
+    s_gen = student_logits if student_gen_logits is None else student_gen_logits
+    t_on_s = teacher_logits if teacher_on_student_logits is None else teacher_on_student_logits
+    rev = skew_reverse_kl(
+        s_gen,
+        t_on_s,
+        alpha=alpha,
+        temperature=temperature,
+        reduction=reduction,
+    )
+    return forward_weight * fwd + reverse_weight * rev
 
 
 def teacher_prompt_hidden(model, prompt_embeds: "torch.Tensor") -> "torch.Tensor":
@@ -179,15 +303,21 @@ def isolated_qa_loss(model, prefix_embeds, response_embeds, response_ids, lora_m
 
 def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
                    response_ids, lora_modules=None, past_key_values=None,
-                   student_logits=None, teacher_logits=None):
+                   student_logits=None, teacher_logits=None,
+                   distill_loss: str = "kl", skew_alpha: float = 0.1,
+                   temperature: float = 1.0):
     """KL(student || teacher) where student cannot see the raw document tokens.
 
     Optionally accepts precomputed ``student_logits`` (to share the forward pass
     with ``isolated_qa_loss``) and cached ``teacher_logits`` to avoid re-running
-    the frozen teacher every step.
+    the frozen teacher every step. Supports ``distill_loss="distillm2"`` for
+    DistiLLM-2 contrastive skew-KL distillation.
     """
     _require_torch()
     from photon_adapter.icae_encoder import ICAEEncoder
+
+    if distill_loss not in ("kl", "distillm2"):
+        raise ValueError(f"unsupported distill_loss: {distill_loss!r}")
 
     response_len = len(response_ids)
     if student_logits is not None:
@@ -208,6 +338,13 @@ def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
             teacher = model(inputs_embeds=teacher_embeds[:-1][None], use_cache=False).logits[
                 0, response_start - 1: response_start - 1 + response_len
             ]
+    if distill_loss == "distillm2":
+        return distillm2_contrastive_loss(
+            student,
+            teacher,
+            alpha=skew_alpha,
+            temperature=temperature,
+        )
     return F.kl_div(
         F.log_softmax(student.float(), dim=-1),
         F.log_softmax(teacher.float(), dim=-1),
