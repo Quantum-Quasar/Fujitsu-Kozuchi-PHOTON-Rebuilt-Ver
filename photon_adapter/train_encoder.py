@@ -13,6 +13,17 @@ if str(ROOT) not in sys.path:
 from photon_adapter.data import load_jsonl, split_prompt_sets
 from photon_adapter.encoder import HierarchicalEncoder
 from photon_adapter.injector import ConditionInjector
+from photon_adapter.lora_inject import ScheduleFreeAdamW, build_lora_plus_param_groups
+
+
+def _opt_eval(optimizer) -> None:
+    if hasattr(optimizer, "eval"):
+        optimizer.eval()
+
+
+def _opt_train(optimizer) -> None:
+    if hasattr(optimizer, "train"):
+        optimizer.train()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--group", type=int, default=4)
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--optimizer", choices=("adamw", "schedulefree"), default="adamw",
+                        help="Optimizer: standard AdamW or pure-PyTorch Schedule-Free AdamW (NeurIPS 2024)")
+    parser.add_argument("--lora-plus-ratio", type=float, default=1.0,
+                        help="LoRA+ LR multiplier for zero-init *_up projections (1.0 = disabled, e.g. 8.0)")
     parser.add_argument("--injector", choices=("soft_prompt", "cross_attention"),
                         default="soft_prompt")
     parser.add_argument("--device", default="cpu")
@@ -106,6 +121,8 @@ def dry_run(args: argparse.Namespace) -> dict:
         "group": args.group,
         "steps": args.steps,
         "lr": args.lr,
+        "optimizer": args.optimizer,
+        "lora_plus_ratio": args.lora_plus_ratio,
         "injector": args.injector,
         "losses": [
             "next_token_prediction",
@@ -182,8 +199,21 @@ def train(args: argparse.Namespace) -> dict:
     injector = ConditionInjector(
         width, soft_tokens=args.soft_tokens, kind=args.injector,
     ).to(device)
-    params = list(encoder.parameters()) + list(injector.parameters())
-    optimizer = torch.optim.AdamW(params, lr=args.lr)
+    named_params = (
+        [(f"encoder.{n}", p) for n, p in encoder.named_parameters()]
+        + [(f"injector.{n}", p) for n, p in injector.named_parameters()]
+    )
+    params = [p for _, p in named_params]
+    if args.lora_plus_ratio != 1.0:
+        opt_params = build_lora_plus_param_groups(
+            named_params, base_lr=args.lr, ratio=args.lora_plus_ratio,
+        )
+    else:
+        opt_params = params
+    if args.optimizer == "schedulefree":
+        optimizer = ScheduleFreeAdamW(opt_params, lr=args.lr)
+    else:
+        optimizer = torch.optim.AdamW(opt_params, lr=args.lr)
 
     def row_loss(row: dict, step_index: int = 0) -> tuple:
         ids = torch.tensor(row["ids"], device=device)
@@ -241,6 +271,7 @@ def train(args: argparse.Namespace) -> dict:
         n = len(validation)
         return total / n, ntp_sum / n, recon_sum / n, icae_sum / n
 
+    _opt_eval(optimizer)
     before, before_ntp, before_recon, before_icae = eval_nll()
     print(json.dumps({
         "event": "eval", "step": 0, "validation_loss": before,
@@ -252,6 +283,7 @@ def train(args: argparse.Namespace) -> dict:
         "encoder": {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()},
         "injector": {k: v.detach().cpu().clone() for k, v in injector.state_dict().items()},
     }
+    _opt_train(optimizer)
     log_every = args.log_every or max(1, args.steps // 10)
     for step in range(args.steps):
         optimizer.zero_grad()
@@ -263,6 +295,7 @@ def train(args: argparse.Namespace) -> dict:
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         optimizer.step()
         if (step + 1) % log_every == 0 or step + 1 == args.steps:
+            _opt_eval(optimizer)
             score, val_ntp, val_recon, val_icae = eval_nll()
             print(json.dumps({
                 "event": "eval",
@@ -283,6 +316,7 @@ def train(args: argparse.Namespace) -> dict:
                     "encoder": {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()},
                     "injector": {k: v.detach().cpu().clone() for k, v in injector.state_dict().items()},
                 }
+            _opt_train(optimizer)
 
     encoder.load_state_dict({k: v.to(device) for k, v in best_state["encoder"].items()})
     injector.load_state_dict({k: v.to(device) for k, v in best_state["injector"].items()})
@@ -312,6 +346,8 @@ def train(args: argparse.Namespace) -> dict:
             "stages": args.stages,
             "group": args.group,
             "injector": args.injector,
+            "optimizer": args.optimizer,
+            "lora_plus_ratio": args.lora_plus_ratio,
         },
         "audit": {
             "validation_loss_initial": before,
@@ -324,6 +360,8 @@ def train(args: argparse.Namespace) -> dict:
             "train_examples": len(training),
             "validation_examples": len(validation),
             "steps": args.steps,
+            "optimizer": args.optimizer,
+            "lora_plus_ratio": args.lora_plus_ratio,
             "icae_weight": args.icae_weight,
             "icae_span": args.icae_span,
             "recon_weight": args.recon_weight,

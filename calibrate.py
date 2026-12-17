@@ -6,6 +6,18 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import AutoModelForCausalLM
 from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+from photon_adapter.losses import taid_kl_loss
+from photon_adapter.lora_inject import ScheduleFreeAdamW, build_lora_plus_param_groups
+
+
+def _opt_eval(optimizer):
+    if hasattr(optimizer, "eval"):
+        optimizer.eval()
+
+
+def _opt_train(optimizer):
+    if hasattr(optimizer, "train"):
+        optimizer.train()
 
 
 class Hierarchy(nn.Module):
@@ -101,7 +113,8 @@ def teacher_targets(model,rows,chunk,tail,device,max_cache_bytes=256<<20):
     return targets
 
 
-def nll(model,hierarchy,row,tail,device,teacher=None):
+def nll(model,hierarchy,row,tail,device,teacher=None,distill_loss="kl",
+        progress=1.0,taid_t_start=0.4,taid_t_end=1.0):
     ids=torch.tensor(row["ids"],device=device)
     with torch.no_grad():
         embeddings=model.get_input_embeddings()(ids)
@@ -135,7 +148,12 @@ def nll(model,hierarchy,row,tail,device,teacher=None):
         if teacher is not None:
             student=all_logits[hierarchy.prefix-1:].float()
             ref=teacher[archived-start_archived:position+count-start_archived].to(device=device,dtype=torch.float32)
-            kl=kl+F.kl_div(F.log_softmax(student,dim=-1),F.log_softmax(ref,dim=-1),log_target=True,reduction="sum")
+            if distill_loss=="taid":
+                kl=kl+taid_kl_loss(student,ref,progress=progress,t_start=taid_t_start,
+                                   t_end=taid_t_end,reduction="sum")
+            else:
+                kl=kl+F.kl_div(F.log_softmax(student,dim=-1),F.log_softmax(ref,dim=-1),
+                               log_target=True,reduction="sum")
             kl_tokens+=student.shape[0]
         position+=count
         if position<len(ids):
@@ -241,7 +259,8 @@ def cache_mtp_teacher_logits(model,target_h,mask,max_cache_bytes=256<<20):
     return cached
 
 
-def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None):
+def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=None,
+                   distill_loss="kl",progress=1.0,taid_t_start=0.4,taid_t_end=1.0):
     draft_h=hierarchy.predict_mtp(h,e)
     # The output head acts independently on each row. Select valid states
     # before projection to avoid materializing vocabulary-sized padded rows.
@@ -254,8 +273,11 @@ def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=N
         else:
             t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
-    kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
-                log_target=True,reduction="batchmean")
+    if distill_loss=="taid":
+        kl=taid_kl_loss(d_flat,t_flat,progress=progress,t_start=taid_t_start,t_end=taid_t_end)
+    else:
+        kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
+                    log_target=True,reduction="batchmean")
     ce=F.cross_entropy(d_flat,y_flat)
     with torch.no_grad():
         teacher_top1=t_flat.argmax(-1)
@@ -280,7 +302,9 @@ def evaluate_mtp(model,hierarchy,samples,batch_size=64,cached_teacher=None):
     return total_loss/total_count,total_acc/total_count
 
 
-def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
+def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device,
+              distill_loss="kl",taid_t_start=0.4,taid_t_end=1.0,
+              optimizer_name="adamw",lora_plus_ratio=1.0):
     train_samples=collect_mtp_samples(model,hierarchy,training,tail,device)
     val_samples=collect_mtp_samples(model,hierarchy,validation,tail,device)
     train_teacher=cache_mtp_teacher_logits(model,train_samples[2],train_samples[4])
@@ -288,40 +312,56 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
     initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
     if not np.isfinite(initial_loss):
         raise ValueError("non-finite initial MTP validation loss")
-    mtp_params=[hierarchy.mtp_down.weight,hierarchy.mtp_up.weight]
+    mtp_named=[("mtp_down.weight",hierarchy.mtp_down.weight),("mtp_up.weight",hierarchy.mtp_up.weight)]
+    mtp_params=[p for _,p in mtp_named]
     best_loss,best_acc=initial_loss,initial_acc
     best_weights={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()
                   if k.startswith("mtp_")}
     mtp_steps_total=max(32,steps*4)
     mtp_lr=max(lr*10.0,3e-3)
-    optimizer=torch.optim.AdamW(mtp_params,lr=mtp_lr,weight_decay=0.0)
-    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=mtp_steps_total,eta_min=0.1*mtp_lr)
+    opt_params=(
+        build_lora_plus_param_groups(mtp_named,base_lr=mtp_lr,ratio=lora_plus_ratio,weight_decay=0.0)
+        if lora_plus_ratio!=1.0 else mtp_params
+    )
+    if optimizer_name=="schedulefree":
+        optimizer=ScheduleFreeAdamW(opt_params,lr=mtp_lr,weight_decay=0.0)
+        scheduler=None
+    else:
+        optimizer=torch.optim.AdamW(opt_params,lr=mtp_lr,weight_decay=0.0)
+        scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=mtp_steps_total,eta_min=0.1*mtp_lr)
     h,e,th,tid,mask=train_samples
     batch_size=min(64,len(h))
     eval_every=max(1,mtp_steps_total//4)
+    _opt_train(optimizer)
     for step in range(mtp_steps_total):
         optimizer.zero_grad()
+        progress=step/max(1,mtp_steps_total-1)
         if batch_size<len(h):
             indices=torch.randint(0,len(h),(batch_size,),device=device)
             t_batch=train_teacher[indices.cpu()] if train_teacher is not None else None
             loss,_=mtp_batch_loss(model,hierarchy,h[indices],e[indices],
                                   th[indices],tid[indices],mask[indices],
-                                  cached_teacher=t_batch)
+                                  cached_teacher=t_batch,distill_loss=distill_loss,
+                                  progress=progress,taid_t_start=taid_t_start,taid_t_end=taid_t_end)
         else:
             loss,_=mtp_batch_loss(model,hierarchy,h,e,th,tid,mask,
-                                  cached_teacher=train_teacher)
+                                  cached_teacher=train_teacher,distill_loss=distill_loss,
+                                  progress=progress,taid_t_start=taid_t_start,taid_t_end=taid_t_end)
         if not torch.isfinite(loss):
             raise ValueError("non-finite MTP calibration loss")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(mtp_params,1.0)
         optimizer.step()
-        scheduler.step()
+        if scheduler is not None:
+            scheduler.step()
         if (step+1)%eval_every==0 or step+1==mtp_steps_total:
+            _opt_eval(optimizer)
             val_loss,val_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
             if np.isfinite(val_loss) and val_loss<best_loss:
                 best_loss,best_acc=val_loss,val_acc
                 best_weights={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()
                               if k.startswith("mtp_")}
+            _opt_train(optimizer)
     state=hierarchy.state_dict()
     for key,value in best_weights.items():
         state[key]=value.to(device)
@@ -351,11 +391,18 @@ def train(args,source,source_sha,path):
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
     salience_heads=getattr(args,"salience_heads",None) or 1
     nonlinear_mlp=bool(getattr(args,"nonlinear_mlp",False))
+    distill_loss=getattr(args,"distill_loss","kl")
+    taid_t_start=float(getattr(args,"taid_t_start",0.4))
+    taid_t_end=float(getattr(args,"taid_t_end",1.0))
+    optimizer_name=getattr(args,"optimizer","adamw")
+    lora_plus_ratio=float(getattr(args,"lora_plus_ratio",1.0))
     names=("chunk_size","prefix_tokens","rank","prompt_tail_tokens","training_steps")
     config=dict(zip(names,(args.chunk,args.prefix,args.rank,args.tail,args.steps),strict=True))
     if not (4<=args.chunk<=2048 and args.chunk%4==0 and 2<=args.prefix<=32 and
             1<=args.rank<=256 and 0<=args.tail<args.chunk and 1<=args.steps and args.lr>0 and
-            0<=mtp_steps<=4 and 1<=mtp_rank<=256):
+            0<=mtp_steps<=4 and 1<=mtp_rank<=256 and
+            distill_loss in ("kl","taid") and optimizer_name in ("adamw","schedulefree") and
+            lora_plus_ratio>0):
         raise ValueError("invalid calibration dimensions or optimizer settings")
     if mtp_steps>0:
         config["mtp_steps"]=mtp_steps
@@ -364,6 +411,12 @@ def train(args,source,source_sha,path):
         config["salience_heads"]=salience_heads
     if nonlinear_mlp:
         config["nonlinear_mlp"]=1
+    if distill_loss!="kl":
+        config["distill_loss"]=distill_loss
+    if optimizer_name!="adamw":
+        config["optimizer"]=optimizer_name
+    if lora_plus_ratio!=1.0:
+        config["lora_plus_ratio"]=lora_plus_ratio
     torch.set_num_threads(min(4,torch.get_num_threads()))
     torch.manual_seed(42)
     train_raw,eval_raw=examples(args.train),examples(args.validation)
@@ -399,33 +452,52 @@ def train(args,source,source_sha,path):
     with torch.no_grad():
         hierarchy.converter_gate.fill_(best_gain)
     teachers=teacher_targets(model,training,args.chunk,args.tail,device)
-    base_params=[p for name,p in hierarchy.named_parameters() if not name.startswith("mtp_")]
-    optimizer=torch.optim.AdamW(base_params,lr=args.lr,weight_decay=0.0)
-    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=args.steps,eta_min=0.1*args.lr)
+    base_named=[(name,p) for name,p in hierarchy.named_parameters() if not name.startswith("mtp_")]
+    base_params=[p for _,p in base_named]
+    opt_params=(
+        build_lora_plus_param_groups(base_named,base_lr=args.lr,ratio=lora_plus_ratio,weight_decay=0.0)
+        if lora_plus_ratio!=1.0 else base_params
+    )
+    if optimizer_name=="schedulefree":
+        optimizer=ScheduleFreeAdamW(opt_params,lr=args.lr,weight_decay=0.0)
+        scheduler=None
+    else:
+        optimizer=torch.optim.AdamW(opt_params,lr=args.lr,weight_decay=0.0)
+        scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=args.steps,eta_min=0.1*args.lr)
     eval_every=max(1,args.steps//4)
+    _opt_train(optimizer)
     for index in range(args.steps):
         optimizer.zero_grad()
         row=training[index%len(training)]
         target=True if teachers is None else teachers[index%len(training)]
-        loss=nll(model,hierarchy,row,args.tail,device,teacher=target)
+        progress=index/max(1,args.steps-1)
+        loss=nll(model,hierarchy,row,args.tail,device,teacher=target,
+                 distill_loss=distill_loss,progress=progress,
+                 taid_t_start=taid_t_start,taid_t_end=taid_t_end)
         if not torch.isfinite(loss):raise ValueError("non-finite calibration loss")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(base_params,1.0)
         optimizer.step()
-        scheduler.step()
+        if scheduler is not None:
+            scheduler.step()
         if (index+1)%eval_every==0 or index+1==args.steps:
+            _opt_eval(optimizer)
             score=evaluate(model,hierarchy,validation,args.tail,device)
             if np.isfinite(score) and score<best_nll:
                 best_nll=score
                 best_state={k:v.detach().cpu().clone() for k,v in hierarchy.state_dict().items()}
+            _opt_train(optimizer)
     hierarchy.load_state_dict({k:v.to(device) for k,v in best_state.items()})
     after=best_nll
     audit={"validation_nll_initial":before,"validation_nll_final":after,
-           "train_examples":len(training),"validation_examples":len(validation),"seed":42}
+           "train_examples":len(training),"validation_examples":len(validation),"seed":42,
+           "distill_loss":distill_loss,"optimizer":optimizer_name,"lora_plus_ratio":lora_plus_ratio}
     if not np.isfinite(after):
         raise ValueError("non-finite held-out calibration metric")
     if mtp_steps>0:
-        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device))
+        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device,
+                               distill_loss=distill_loss,taid_t_start=taid_t_start,taid_t_end=taid_t_end,
+                               optimizer_name=optimizer_name,lora_plus_ratio=lora_plus_ratio))
     for label,file in (("train",args.train),("validation",args.validation)):
         with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)

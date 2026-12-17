@@ -41,6 +41,58 @@ class LossBundle:
         }
 
 
+def taid_interpolation_weight(
+    progress: float,
+    t_start: float = 0.4,
+    t_end: float = 1.0,
+) -> float:
+    """Linear TAID target interpolation weight t in [0, 1] over training progress.
+
+    Reference: Sakana AI, *TAID: Temporally Adaptive Interpolated Distillation*
+    (ICLR 2025 Spotlight, arXiv:2501.16937).
+    """
+    if not (0.0 <= t_start <= 1.0 and 0.0 <= t_end <= 1.0):
+        raise ValueError("t_start and t_end must be in [0.0, 1.0]")
+    clamped = min(1.0, max(0.0, float(progress)))
+    return float(t_start + (t_end - t_start) * clamped)
+
+
+def taid_kl_loss(
+    student_logits: "torch.Tensor",
+    teacher_logits: "torch.Tensor",
+    progress: float,
+    t_start: float = 0.4,
+    t_end: float = 1.0,
+    temperature: float = 1.0,
+    reduction: str = "batchmean",
+) -> "torch.Tensor":
+    """TAID temporally adaptive interpolated forward-KL distillation loss.
+
+    Smoothly interpolates the detached logit-space target distribution from the
+    student toward the teacher as training ``progress`` moves from 0 to 1:
+
+        z_target = (1 - t) * sg(z_student / T) + t * (z_teacher / T)
+        L_TAID   = T^2 * KL(softmax(z_target) || softmax(z_student / T))
+
+    Mitigates capacity-gap forward-KL mode-averaging with zero extra forward
+    passes (Sakana AI, ICLR 2025 Spotlight, arXiv:2501.16937).
+    """
+    _require_torch()
+    if temperature <= 0.0:
+        raise ValueError("temperature must be > 0")
+    t = taid_interpolation_weight(progress, t_start=t_start, t_end=t_end)
+    s_scaled = student_logits.float() / temperature
+    t_scaled = teacher_logits.float() / temperature
+    interp_logits = (1.0 - t) * s_scaled.detach() + t * t_scaled.detach()
+    kl = F.kl_div(
+        F.log_softmax(s_scaled, dim=-1),
+        F.log_softmax(interp_logits, dim=-1),
+        log_target=True,
+        reduction=reduction,
+    )
+    return kl * (temperature * temperature)
+
+
 def teacher_prompt_hidden(model, prompt_embeds: "torch.Tensor") -> "torch.Tensor":
     """Frozen teacher last-layer states over the prompt (no grad)."""
     _require_torch()
@@ -103,7 +155,7 @@ def response_ntp_loss(model, conditioned, embeds, ids, response_start: int):
 
 def response_kl_loss(model, conditioned, embeds, ids, response_start: int,
                      teacher_log_probs=None):
-    """KL(student || teacher) on the response span; teacher sees full token embeds."""
+    """Forward KL(teacher || student) on the response span; teacher sees full token embeds."""
     _require_torch()
     response_len = len(ids) - response_start
     student_inputs = torch.cat((conditioned, embeds[response_start:-1]), dim=0)
@@ -179,12 +231,16 @@ def isolated_qa_loss(model, prefix_embeds, response_embeds, response_ids, lora_m
 
 def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
                    response_ids, lora_modules=None, past_key_values=None,
-                   student_logits=None, teacher_logits=None):
-    """KL(student || teacher) where student cannot see the raw document tokens.
+                   student_logits=None, teacher_logits=None,
+                   distill_loss: str = "kl", progress: float = 1.0,
+                   taid_t_start: float = 0.4, taid_t_end: float = 1.0,
+                   temperature: float = 1.0):
+    """Forward KL(teacher || student) where student cannot see the raw document tokens.
 
     Optionally accepts precomputed ``student_logits`` (to share the forward pass
     with ``isolated_qa_loss``) and cached ``teacher_logits`` to avoid re-running
-    the frozen teacher every step.
+    the frozen teacher every step. When ``distill_loss == "taid"``, computes
+    temporally adaptive interpolated distillation via :func:`taid_kl_loss`.
     """
     _require_torch()
     from photon_adapter.icae_encoder import ICAEEncoder
@@ -208,6 +264,17 @@ def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
             teacher = model(inputs_embeds=teacher_embeds[:-1][None], use_cache=False).logits[
                 0, response_start - 1: response_start - 1 + response_len
             ]
+    if distill_loss == "taid":
+        return taid_kl_loss(
+            student,
+            teacher,
+            progress=progress,
+            t_start=taid_t_start,
+            t_end=taid_t_end,
+            temperature=temperature,
+        )
+    if distill_loss != "kl":
+        raise ValueError(f"unsupported distill_loss: {distill_loss!r}")
     return F.kl_div(
         F.log_softmax(student.float(), dim=-1),
         F.log_softmax(teacher.float(), dim=-1),

@@ -11,6 +11,7 @@ class LoRAConfig:
     alpha: float = 16.0
     target_modules: tuple[str, ...] = ("q_proj", "v_proj", "k_proj", "o_proj")
     dropout: float = 0.0
+    use_dora: bool = False
 
 
 def describe_phase3(config: LoRAConfig | None = None) -> dict:
@@ -25,6 +26,7 @@ def describe_phase3(config: LoRAConfig | None = None) -> dict:
         "alpha": config.alpha,
         "target_modules": list(config.target_modules),
         "dropout": config.dropout,
+        "use_dora": config.use_dora,
         "storage": "separate LoRA file; GGUF backbone remains byte-identical",
         "note": "Enable only if Phase 2 encoder-only training is insufficient.",
     }
