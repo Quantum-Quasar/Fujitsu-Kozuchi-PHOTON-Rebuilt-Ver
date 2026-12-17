@@ -1,5 +1,39 @@
 #pragma once
 
+#ifdef PHOTON_HIERGEN_STANDALONE_R12
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+using llama_token = int32_t;
+using llama_pos = int32_t;
+using llama_seq_id = int32_t;
+static constexpr llama_token LLAMA_TOKEN_NULL = -1;
+
+static inline void require(bool ok, const char * message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+static inline unsigned lowest_bit(uint32_t value) {
+#ifdef _MSC_VER
+    unsigned long index;
+    _BitScanForward(&index, value);
+    return static_cast<unsigned>(index);
+#else
+    return static_cast<unsigned>(__builtin_ctz(value));
+#endif
+}
+#endif // PHOTON_HIERGEN_STANDALONE_R12
+
+#ifndef PHOTON_HIERGEN_STANDALONE_R12
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -501,7 +535,9 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
     return result;
 }
 
-static std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature, float top_p) {
+#endif // !PHOTON_HIERGEN_STANDALONE_R12
+
+[[maybe_unused]] static std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature, float top_p) {
     require(!logits.empty() && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f,
             "invalid stochastic sampling distribution parameters");
     const float peak = *std::max_element(logits.begin(), logits.end());
@@ -561,7 +597,7 @@ static std::vector<double> softmax_top_p(const std::vector<float> & logits, floa
     return probs;
 }
 
-static llama_token sample_categorical(const std::vector<double> & probs, std::mt19937_64 & rng) {
+[[maybe_unused]] static llama_token sample_categorical(const std::vector<double> & probs, std::mt19937_64 & rng) {
     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
     double cumulative = 0.0;
     llama_token fallback = 0;
@@ -577,7 +613,7 @@ static llama_token sample_categorical(const std::vector<double> & probs, std::mt
     return fallback;
 }
 
-static llama_token sample_residual(const std::vector<double> & target,
+[[maybe_unused]] static llama_token sample_residual(const std::vector<double> & target,
                                    const std::vector<double> & draft,
                                    std::mt19937_64 & rng) {
     std::vector<double> residual(target.size(), 0.0);
@@ -599,6 +635,930 @@ static llama_token sample_residual(const std::vector<double> & target,
     return sample_categorical(residual, rng);
 }
 
+
+// ============================================================================
+// Round 12 PR 2: Fused Single-Pass Sparse Sampling, Unified Hybrid OPT-Tree
+// with Exact Stochastic Coupling, Zero-Alloc FlatTreeBatch, & Adaptive
+// Speculation Controller.
+// ============================================================================
+
+struct SparseEntry {
+    int32_t tok = -1;
+    float prob = 0.0f;
+};
+
+// Compact sorted sparse probability distribution ({tok, prob} descending by prob).
+// Reuses internal vector capacity across calls for zero per-call heap allocations.
+struct SparseDist {
+    std::vector<SparseEntry> entries;
+
+    void clear() {
+        entries.clear();
+    }
+
+    void reserve(size_t n) {
+        entries.reserve(n);
+    }
+
+    bool empty() const {
+        return entries.empty();
+    }
+
+    size_t size() const {
+        return entries.size();
+    }
+
+    float prob_of(int32_t tok) const {
+        for (const auto & e : entries) {
+            if (e.tok == tok) {
+                return e.prob;
+            }
+        }
+        return 0.0f;
+    }
+};
+
+struct SparseSamplerParams {
+    float temperature = 1.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int32_t top_k = 0;
+    float rep_penalty = 1.0f;
+};
+
+// Reusable workspace for fused single-pass sparse sampling (RepPen + Min-P +
+// Top-K + Top-P / FlashGumbel) and O(|S_p| + |S_q|) exact sparse residual
+// identity R_i = S_i + (1 - r_i). Zero per-call heap allocations after reserve().
+class SparseSamplerWorkspace {
+public:
+    struct Cand {
+        int32_t tok;
+        float logit;
+    };
+
+    void reserve(int32_t vocab_size) {
+        require(vocab_size > 0, "invalid vocabulary size for SparseSamplerWorkspace");
+        if (vocab_size > vocab_cap_) {
+            vocab_cap_ = vocab_size;
+            const size_t words = (static_cast<size_t>(vocab_size) + 63u) >> 6;
+            rep_bits_.assign(words, 0ULL);
+            q_scratch_.assign(static_cast<size_t>(vocab_size), 0.0f);
+        }
+        if (rep_dirty_.capacity() < 512) rep_dirty_.reserve(512);
+        if (candidates_.capacity() < 2048) candidates_.reserve(2048);
+        if (weights_.capacity() < 2048) weights_.reserve(2048);
+        if (residual_scratch_.capacity() < 2048) residual_scratch_.reserve(2048);
+        if (deflate_scratch_.capacity() < 2048) deflate_scratch_.reserve(2048);
+    }
+
+    // Fused RepPen + Min-P + Top-K + Top-P into a sorted SparseDist with 0 heap allocs.
+    void build_sparse_dist(const float * logits,
+                           int32_t vocab_size,
+                           const SparseSamplerParams & params,
+                           SparseDist & out,
+                           const int32_t * recent_tokens = nullptr,
+                           int32_t recent_len = 0) {
+        require(logits != nullptr && vocab_size > 0, "invalid logits pointer or vocab size");
+        require(params.temperature > 0.0f && params.top_p > 0.0f && params.top_p <= 1.0f,
+                "invalid sparse sampler temperature/top_p");
+        require(params.min_p >= 0.0f && params.min_p <= 1.0f && params.top_k >= 0 && params.rep_penalty > 0.0f,
+                "invalid sparse sampler min_p/top_k/rep_penalty");
+        if (vocab_size > vocab_cap_) {
+            reserve(vocab_size);
+        }
+
+        const bool use_rep = (params.rep_penalty != 1.0f) && (recent_tokens != nullptr) && (recent_len > 0);
+        const float rep = params.rep_penalty;
+        const float inv_rep = 1.0f / rep;
+        if (use_rep) {
+            mark_recent(recent_tokens, recent_len, vocab_size);
+        }
+
+        // Pass 1: Find max logit m (applying O(R) repetition-penalty bitmap only on non-zero 64-tok blocks).
+        float m = -std::numeric_limits<float>::infinity();
+        int32_t argmax_tok = 0;
+        if (!use_rep) {
+            for (int32_t i = 0; i < vocab_size; ++i) {
+                const float z = logits[i];
+                if (z > m) {
+                    m = z;
+                    argmax_tok = i;
+                }
+            }
+        } else {
+            const int32_t n_blocks = (vocab_size + 63) >> 6;
+            for (int32_t b = 0; b < n_blocks; ++b) {
+                const int32_t base = b << 6;
+                const int32_t end = std::min(base + 64, vocab_size);
+                const uint64_t mask = rep_bits_[static_cast<size_t>(b)];
+                if (mask == 0ULL) {
+                    for (int32_t i = base; i < end; ++i) {
+                        const float z = logits[i];
+                        if (z > m) {
+                            m = z;
+                            argmax_tok = i;
+                        }
+                    }
+                } else {
+                    for (int32_t i = base; i < end; ++i) {
+                        float z = logits[i];
+                        if ((mask >> (i - base)) & 1ULL) {
+                            z = (z > 0.0f) ? (z * inv_rep) : (z * rep);
+                        }
+                        if (z > m) {
+                            m = z;
+                            argmax_tok = i;
+                        }
+                    }
+                }
+            }
+        }
+        require(std::isfinite(m), "model returned a non-finite logit");
+
+        // Logit-space floor: z_floor = m + max(-18 * T, T * ln(p_min))
+        const float T = params.temperature;
+        const float floor_offset = (params.min_p > 0.0f)
+            ? std::max(-18.0f * T, T * std::log(params.min_p))
+            : (-18.0f * T);
+        const float z_floor = m + floor_offset;
+
+        // Pass 2: Fused threshold filter collecting surviving M << V candidates.
+        candidates_.clear();
+        if (!use_rep) {
+            for (int32_t i = 0; i < vocab_size; ++i) {
+                const float z = logits[i];
+                if (z >= z_floor && std::isfinite(z)) {
+                    candidates_.push_back({i, z});
+                }
+            }
+        } else {
+            const int32_t n_blocks = (vocab_size + 63) >> 6;
+            for (int32_t b = 0; b < n_blocks; ++b) {
+                const int32_t base = b << 6;
+                const int32_t end = std::min(base + 64, vocab_size);
+                const uint64_t mask = rep_bits_[static_cast<size_t>(b)];
+                if (mask == 0ULL) {
+                    for (int32_t i = base; i < end; ++i) {
+                        const float z = logits[i];
+                        if (z >= z_floor && std::isfinite(z)) {
+                            candidates_.push_back({i, z});
+                        }
+                    }
+                } else {
+                    for (int32_t i = base; i < end; ++i) {
+                        float z = logits[i];
+                        if ((mask >> (i - base)) & 1ULL) {
+                            z = (z > 0.0f) ? (z * inv_rep) : (z * rep);
+                        }
+                        if (z >= z_floor && std::isfinite(z)) {
+                            candidates_.push_back({i, z});
+                        }
+                    }
+                }
+            }
+            clear_recent();
+        }
+
+        if (candidates_.empty()) {
+            candidates_.push_back({argmax_tok, m});
+        }
+
+        const auto cand_greater = [](const Cand & a, const Cand & b) {
+            return (a.logit != b.logit) ? (a.logit > b.logit) : (a.tok < b.tok);
+        };
+
+        // Top-K via O(M) nth_element before sorting.
+        if (params.top_k > 0 && static_cast<int32_t>(candidates_.size()) > params.top_k) {
+            std::nth_element(candidates_.begin(), candidates_.begin() + params.top_k,
+                             candidates_.end(), cand_greater);
+            candidates_.resize(static_cast<size_t>(params.top_k));
+        }
+
+        std::sort(candidates_.begin(), candidates_.end(), cand_greater);
+
+        // Compute exp() ONLY on the surviving M << V candidates.
+        const size_t M = candidates_.size();
+        const double inv_temp = 1.0 / static_cast<double>(T);
+        const double peak_d = static_cast<double>(candidates_[0].logit);
+        weights_.resize(M);
+        double sum = 0.0;
+        for (size_t i = 0; i < M; ++i) {
+            const double w = std::exp((static_cast<double>(candidates_[i].logit) - peak_d) * inv_temp);
+            weights_[i] = w;
+            sum += w;
+        }
+        require(std::isfinite(sum) && sum > 0.0, "invalid sparse softmax normalizer");
+
+        size_t cutoff = M;
+        double kept_sum = sum;
+        if (params.top_p < 1.0f) {
+            const double target_mass = static_cast<double>(params.top_p) * sum;
+            double acc = 0.0;
+            cutoff = 0;
+            for (; cutoff < M; ++cutoff) {
+                acc += weights_[cutoff];
+                if (acc >= target_mass) {
+                    ++cutoff;
+                    break;
+                }
+            }
+            if (cutoff == 0) {
+                cutoff = 1;
+                acc = weights_[0];
+            }
+            kept_sum = acc;
+        }
+
+        const double inv_kept = 1.0 / kept_sum;
+        out.entries.resize(cutoff);
+        for (size_t i = 0; i < cutoff; ++i) {
+            out.entries[i] = {candidates_[i].tok, static_cast<float>(weights_[i] * inv_kept)};
+        }
+    }
+
+    // FlashGumbel: single-pass Gumbel-max sampling directly over filtered candidates.
+    int32_t sample_flash_gumbel(const float * logits,
+                                int32_t vocab_size,
+                                const SparseSamplerParams & params,
+                                std::mt19937_64 & rng,
+                                const int32_t * recent_tokens = nullptr,
+                                int32_t recent_len = 0) {
+        SparseDist tmp;
+        build_sparse_dist(logits, vocab_size, params, tmp, recent_tokens, recent_len);
+        std::uniform_real_distribution<double> uni(1.0e-15, 1.0 - 1.0e-15);
+        int32_t best_tok = tmp.entries[0].tok;
+        double best_score = -std::numeric_limits<double>::infinity();
+        for (const auto & e : tmp.entries) {
+            if (e.prob <= 0.0f) continue;
+            const double gumbel = -std::log(-std::log(uni(rng)));
+            const double score = std::log(static_cast<double>(e.prob)) + gumbel;
+            if (score > best_score) {
+                best_score = score;
+                best_tok = e.tok;
+            }
+        }
+        return best_tok;
+    }
+
+    static int32_t sample_categorical(const SparseDist & dist, std::mt19937_64 & rng) {
+        require(!dist.empty(), "cannot sample from empty SparseDist");
+        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+        double cumulative = 0.0;
+        int32_t fallback = dist.entries[0].tok;
+        for (const auto & e : dist.entries) {
+            if (e.prob > 0.0f) {
+                fallback = e.tok;
+                cumulative += static_cast<double>(e.prob);
+                if (u < cumulative) {
+                    return e.tok;
+                }
+            }
+        }
+        return fallback;
+    }
+
+    // Exact sparse residual identity: R_i = S_i + (1 - r_i), where:
+    //   r_i = sum_{x in S_p cap S_q} p(x)
+    //   S_i = sum_{x in S_p cap S_q} max(0, p(x) - q(x))
+    //   1 - r_i = sum_{x in S_p \ S_q} p(x)
+    // Runs in O(|S_p| + |S_q|) with zero full-V scans and zero heap allocations.
+    double residual_mass(const SparseDist & target, const SparseDist & draft) {
+        for (const auto & e : draft.entries) {
+            if (e.tok >= 0 && e.tok < vocab_cap_) {
+                q_scratch_[static_cast<size_t>(e.tok)] = e.prob;
+            }
+        }
+        double r_i = 0.0;
+        double S_i = 0.0;
+        double total_p = 0.0;
+        for (const auto & e : target.entries) {
+            const double p_x = static_cast<double>(e.prob);
+            total_p += p_x;
+            const float q_x = (e.tok >= 0 && e.tok < vocab_cap_) ? q_scratch_[static_cast<size_t>(e.tok)] : 0.0f;
+            if (q_x > 0.0f) {
+                r_i += p_x;
+                const double diff = p_x - static_cast<double>(q_x);
+                if (diff > 0.0) {
+                    S_i += diff;
+                }
+            }
+        }
+        for (const auto & e : draft.entries) {
+            if (e.tok >= 0 && e.tok < vocab_cap_) {
+                q_scratch_[static_cast<size_t>(e.tok)] = 0.0f;
+            }
+        }
+        const double R_i = S_i + std::max(0.0, total_p - r_i);
+        return std::max(0.0, R_i);
+    }
+
+    // Sample from normalized max(0, target - draft) in O(|S_p| + |S_q|) using
+    // the exact sparse residual identity R_i = S_i + (1 - r_i).
+    int32_t sample_residual(const SparseDist & target, const SparseDist & draft, std::mt19937_64 & rng) {
+        require(!target.empty(), "cannot sample residual from empty target SparseDist");
+        for (const auto & e : draft.entries) {
+            if (e.tok >= 0 && e.tok < vocab_cap_) {
+                q_scratch_[static_cast<size_t>(e.tok)] = e.prob;
+            }
+        }
+        residual_scratch_.clear();
+        double r_i = 0.0;
+        double S_i = 0.0;
+        double total_p = 0.0;
+        for (const auto & e : target.entries) {
+            const double p_x = static_cast<double>(e.prob);
+            total_p += p_x;
+            const float q_x = (e.tok >= 0 && e.tok < vocab_cap_) ? q_scratch_[static_cast<size_t>(e.tok)] : 0.0f;
+            if (q_x > 0.0f) {
+                r_i += p_x;
+                const double diff = p_x - static_cast<double>(q_x);
+                if (diff > 0.0) {
+                    S_i += diff;
+                    residual_scratch_.push_back({e.tok, static_cast<float>(diff)});
+                }
+            } else if (p_x > 0.0) {
+                residual_scratch_.push_back({e.tok, e.prob});
+            }
+        }
+        for (const auto & e : draft.entries) {
+            if (e.tok >= 0 && e.tok < vocab_cap_) {
+                q_scratch_[static_cast<size_t>(e.tok)] = 0.0f;
+            }
+        }
+        const double R_i = S_i + std::max(0.0, total_p - r_i);
+        if (!(R_i > 1.0e-12) || residual_scratch_.empty()) {
+            return sample_categorical(target, rng);
+        }
+        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * R_i;
+        double cumulative = 0.0;
+        int32_t fallback = residual_scratch_.back().tok;
+        for (const auto & e : residual_scratch_) {
+            cumulative += static_cast<double>(e.prob);
+            if (u < cumulative) {
+                return e.tok;
+            }
+        }
+        return fallback;
+    }
+
+    // Exact stochastic mass deflation: p_rem <- norm(max(0, p_rem - q_draft)) in O(|S_p| + |S_q|).
+    bool deflate_in_place(SparseDist & p_rem, const SparseDist & q_draft) {
+        for (const auto & e : q_draft.entries) {
+            if (e.tok >= 0 && e.tok < vocab_cap_) {
+                q_scratch_[static_cast<size_t>(e.tok)] = e.prob;
+            }
+        }
+        deflate_scratch_.clear();
+        double sum = 0.0;
+        for (const auto & e : p_rem.entries) {
+            const float q_x = (e.tok >= 0 && e.tok < vocab_cap_) ? q_scratch_[static_cast<size_t>(e.tok)] : 0.0f;
+            const double diff = static_cast<double>(e.prob) - static_cast<double>(q_x);
+            if (diff > 0.0) {
+                deflate_scratch_.push_back({e.tok, static_cast<float>(diff)});
+                sum += diff;
+            }
+        }
+        for (const auto & e : q_draft.entries) {
+            if (e.tok >= 0 && e.tok < vocab_cap_) {
+                q_scratch_[static_cast<size_t>(e.tok)] = 0.0f;
+            }
+        }
+        if (!(sum > 1.0e-12) || deflate_scratch_.empty()) {
+            return false;
+        }
+        const double inv_sum = 1.0 / sum;
+        for (auto & e : deflate_scratch_) {
+            e.prob = static_cast<float>(static_cast<double>(e.prob) * inv_sum);
+        }
+        p_rem.entries.swap(deflate_scratch_);
+        return true;
+    }
+
+    // Exact deterministic mass deflation: zero rejected_tok and renormalize in O(|S_p|).
+    bool deflate_deterministic_in_place(SparseDist & p_rem, int32_t rejected_tok) {
+        deflate_scratch_.clear();
+        double sum = 0.0;
+        for (const auto & e : p_rem.entries) {
+            if (e.tok == rejected_tok) continue;
+            if (e.prob > 0.0f) {
+                deflate_scratch_.push_back(e);
+                sum += static_cast<double>(e.prob);
+            }
+        }
+        if (!(sum > 1.0e-12) || deflate_scratch_.empty()) {
+            return false;
+        }
+        const double inv_sum = 1.0 / sum;
+        for (auto & e : deflate_scratch_) {
+            e.prob = static_cast<float>(static_cast<double>(e.prob) * inv_sum);
+        }
+        p_rem.entries.swap(deflate_scratch_);
+        return true;
+    }
+
+private:
+    void mark_recent(const int32_t * recent_tokens, int32_t recent_len, int32_t vocab_size) {
+        rep_dirty_.clear();
+        for (int32_t i = 0; i < recent_len; ++i) {
+            const int32_t tok = recent_tokens[i];
+            if (tok >= 0 && tok < vocab_size) {
+                const int32_t w = tok >> 6;
+                const uint64_t bit = 1ULL << (tok & 63);
+                if (rep_bits_[static_cast<size_t>(w)] == 0ULL) {
+                    rep_dirty_.push_back(w);
+                }
+                rep_bits_[static_cast<size_t>(w)] |= bit;
+            }
+        }
+    }
+
+    void clear_recent() {
+        for (const int32_t w : rep_dirty_) {
+            rep_bits_[static_cast<size_t>(w)] = 0ULL;
+        }
+        rep_dirty_.clear();
+    }
+
+    int32_t vocab_cap_ = 0;
+    std::vector<uint64_t> rep_bits_;
+    std::vector<int32_t> rep_dirty_;
+    std::vector<Cand> candidates_;
+    std::vector<double> weights_;
+    std::vector<float> q_scratch_;
+    std::vector<SparseEntry> residual_scratch_;
+    std::vector<SparseEntry> deflate_scratch_;
+};
+
+// ============================================================================
+// 2. Unified Hybrid Draft Tree (Suffix + MTP -> Single OPT-Tree) + Exact
+//    Hybrid Deterministic+Stochastic Tree Verification (Zero TV Distance)
+// ============================================================================
+
+struct HybridTreeNode {
+    int32_t token = -1;
+    int32_t parent = -1;
+    int32_t depth = 0;
+    float cum_score = 1.0f;
+    bool is_deterministic = false;
+    int32_t draft_dist_idx = -1;
+};
+
+struct HybridTreeProposal {
+    int32_t token = -1;
+    float prob = 0.0f;
+    bool is_deterministic = false;
+    int32_t draft_dist_idx = -1;
+};
+
+struct HybridOptTree {
+    static constexpr int32_t MAX_NODES = 32;
+
+    int32_t n_nodes = 0;
+    std::array<HybridTreeNode, MAX_NODES> nodes{};
+    std::array<int32_t, MAX_NODES> child_count{};
+    std::array<std::array<int32_t, MAX_NODES>, MAX_NODES> children{};
+
+    void clear() {
+        n_nodes = 0;
+        child_count.fill(0);
+    }
+
+    void rebuild_children() {
+        child_count.fill(0);
+        // Pass 1: deterministic suffix children first -> guaranteed sibling 0.
+        for (int32_t i = 1; i < n_nodes; ++i) {
+            if (nodes[static_cast<size_t>(i)].is_deterministic) {
+                const int32_t p = nodes[static_cast<size_t>(i)].parent;
+                const int32_t c = child_count[static_cast<size_t>(p)]++;
+                children[static_cast<size_t>(p)][static_cast<size_t>(c)] = i;
+            }
+        }
+        // Pass 2: stochastic MTP children after deterministic sibling 0.
+        for (int32_t i = 1; i < n_nodes; ++i) {
+            if (!nodes[static_cast<size_t>(i)].is_deterministic) {
+                const int32_t p = nodes[static_cast<size_t>(i)].parent;
+                const int32_t c = child_count[static_cast<size_t>(p)]++;
+                children[static_cast<size_t>(p)][static_cast<size_t>(c)] = i;
+            }
+        }
+    }
+};
+
+// Priority-queue OPT-Tree builder combining deterministic suffix continuations
+// (as sibling 0) and stochastic MTP draws up to draft budget B and max depth D.
+class HybridOptTreeBuilder {
+public:
+    struct FrontierEntry {
+        int32_t parent = 0;
+        int32_t depth = 1;
+        int32_t token = -1;
+        float cum_score = 0.0f;
+        bool is_deterministic = false;
+        int32_t draft_dist_idx = -1;
+        int32_t suffix_step = -1;
+    };
+
+    template <typename ExpandMtpFn>
+    void build(HybridOptTree & tree,
+               int32_t root_token,
+               int32_t budget,
+               int32_t max_depth,
+               const int32_t * suffix_tokens,
+               const float * suffix_probs,
+               int32_t suffix_len,
+               ExpandMtpFn && expand_mtp) const {
+        tree.clear();
+        const int32_t max_nodes = std::min<int32_t>(HybridOptTree::MAX_NODES, 1 + std::max<int32_t>(0, budget));
+        tree.nodes[0] = {root_token, -1, 0, 1.0f, true, -1};
+        tree.n_nodes = 1;
+        if (budget <= 0 || max_depth <= 0) {
+            return;
+        }
+
+        std::array<FrontierEntry, 256> heap{};
+        int32_t heap_size = 0;
+        const auto heap_cmp = [](const FrontierEntry & a, const FrontierEntry & b) {
+            if (a.cum_score != b.cum_score) return a.cum_score < b.cum_score;
+            if (a.is_deterministic != b.is_deterministic) return !a.is_deterministic;
+            return a.depth > b.depth;
+        };
+        const auto push_frontier = [&](const FrontierEntry & e) {
+            if (heap_size >= static_cast<int32_t>(heap.size())) return;
+            heap[static_cast<size_t>(heap_size++)] = e;
+            std::push_heap(heap.begin(), heap.begin() + heap_size, heap_cmp);
+        };
+
+        auto enqueue_mtp_children = [&](int32_t parent_idx, int32_t next_depth, float parent_score) {
+            if (next_depth > max_depth) return;
+            std::array<HybridTreeProposal, 16> props{};
+            const int32_t n_props = expand_mtp(parent_idx, next_depth, props.data(),
+                                               static_cast<int32_t>(props.size()));
+            for (int32_t i = 0; i < n_props; ++i) {
+                if (props[static_cast<size_t>(i)].prob <= 0.0f) continue;
+                FrontierEntry fe;
+                fe.parent = parent_idx;
+                fe.depth = next_depth;
+                fe.token = props[static_cast<size_t>(i)].token;
+                fe.cum_score = parent_score * props[static_cast<size_t>(i)].prob;
+                fe.is_deterministic = props[static_cast<size_t>(i)].is_deterministic;
+                fe.draft_dist_idx = props[static_cast<size_t>(i)].draft_dist_idx;
+                fe.suffix_step = -1;
+                push_frontier(fe);
+            }
+        };
+
+        // Seed root with deterministic suffix token 0 (if present) and MTP depth-1 draws.
+        if (suffix_tokens != nullptr && suffix_len > 0 && max_depth >= 1) {
+            const float p0 = (suffix_probs != nullptr) ? suffix_probs[0] : 0.85f;
+            push_frontier({0, 1, suffix_tokens[0], p0, true, -1, 0});
+        }
+        enqueue_mtp_children(0, 1, 1.0f);
+
+        while (tree.n_nodes < max_nodes && heap_size > 0) {
+            std::pop_heap(heap.begin(), heap.begin() + heap_size, heap_cmp);
+            const FrontierEntry top = heap[static_cast<size_t>(--heap_size)];
+            if (top.depth > max_depth) continue;
+
+            // Avoid duplicate (parent, token) child.
+            bool duplicate = false;
+            for (int32_t i = 1; i < tree.n_nodes; ++i) {
+                const auto & existing = tree.nodes[static_cast<size_t>(i)];
+                if (existing.parent == top.parent && existing.token == top.token) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+
+            const int32_t node_idx = tree.n_nodes++;
+            tree.nodes[static_cast<size_t>(node_idx)] = {
+                top.token, top.parent, top.depth, top.cum_score,
+                top.is_deterministic, top.draft_dist_idx
+            };
+
+            // Continue deterministic suffix chain along suffix nodes.
+            if (top.suffix_step >= 0 && top.suffix_step + 1 < suffix_len && top.depth + 1 <= max_depth) {
+                const int32_t next_s = top.suffix_step + 1;
+                const float ps = (suffix_probs != nullptr) ? suffix_probs[next_s] : 0.85f;
+                push_frontier({node_idx, top.depth + 1, suffix_tokens[next_s],
+                               top.cum_score * ps, true, -1, next_s});
+            }
+            enqueue_mtp_children(node_idx, top.depth + 1, top.cum_score);
+        }
+
+        tree.rebuild_children();
+    }
+};
+
+struct HybridVerifyResult {
+    int32_t n_accepted = 0;
+    int32_t last_accepted_node = 0;
+    int32_t bonus_token = -1;
+    int32_t n_emitted = 0;
+    std::array<int32_t, HybridOptTree::MAX_NODES> emitted_tokens{};
+};
+
+// Exact hybrid deterministic + stochastic tree verification via sequential mass-deflation
+// coupling. Preserves the exact target distribution p_u at every node (zero TV distance).
+[[maybe_unused]] static HybridVerifyResult verify_hybrid_tree_exact(
+        const HybridOptTree & tree,
+        const SparseDist * target_dists,
+        const SparseDist * draft_dists,
+        SparseSamplerWorkspace & ws,
+        std::mt19937_64 & rng,
+        SparseDist & p_rem_scratch) {
+    require(tree.n_nodes >= 1 && target_dists != nullptr, "invalid hybrid tree verification input");
+    HybridVerifyResult res{};
+    int32_t u = 0;
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    while (true) {
+        p_rem_scratch.entries = target_dists[u].entries;
+        bool descended = false;
+        const int32_t n_children = tree.child_count[static_cast<size_t>(u)];
+
+        for (int32_t ci = 0; ci < n_children; ++ci) {
+            const int32_t c = tree.children[static_cast<size_t>(u)][static_cast<size_t>(ci)];
+            const HybridTreeNode & child = tree.nodes[static_cast<size_t>(c)];
+            const double p_x = static_cast<double>(p_rem_scratch.prob_of(child.token));
+            const double r = uni(rng);
+
+            if (child.is_deterministic) {
+                // Deterministic sibling: accept with prob p_rem(x_c); on reject zero x_c and renormalize.
+                if (p_x > 0.0 && r < p_x) {
+                    res.emitted_tokens[static_cast<size_t>(res.n_emitted++)] = child.token;
+                    ++res.n_accepted;
+                    res.last_accepted_node = c;
+                    u = c;
+                    descended = true;
+                    break;
+                }
+                if (!ws.deflate_deterministic_in_place(p_rem_scratch, child.token)) {
+                    break;
+                }
+            } else {
+                // Stochastic sibling: accept with prob min(1, p_rem(x_c) / q_c(x_c));
+                // on reject deflate p_rem <- norm(max(0, p_rem - q_c)).
+                require(draft_dists != nullptr && child.draft_dist_idx >= 0,
+                        "missing draft SparseDist for stochastic tree node");
+                const SparseDist & q_c = draft_dists[child.draft_dist_idx];
+                const double q_x = static_cast<double>(q_c.prob_of(child.token));
+                if (q_x > 0.0 && p_x > 0.0 && r * q_x < p_x) {
+                    res.emitted_tokens[static_cast<size_t>(res.n_emitted++)] = child.token;
+                    ++res.n_accepted;
+                    res.last_accepted_node = c;
+                    u = c;
+                    descended = true;
+                    break;
+                }
+                if (!ws.deflate_in_place(p_rem_scratch, q_c)) {
+                    break;
+                }
+            }
+        }
+
+        if (!descended) {
+            const int32_t bonus = SparseSamplerWorkspace::sample_categorical(p_rem_scratch, rng);
+            res.bonus_token = bonus;
+            res.emitted_tokens[static_cast<size_t>(res.n_emitted++)] = bonus;
+            break;
+        }
+    }
+    return res;
+}
+
+// ============================================================================
+// 3. Zero-Allocation Stack FlatTreeBatch<MaxNodes> (O(B + L * D))
+// ============================================================================
+
+template <int32_t MaxNodes = 32>
+struct FlatTreeBatch {
+    static_assert(MaxNodes > 0 && MaxNodes <= 32, "FlatTreeBatch uses 32-bit bitmasks (MaxNodes <= 32)");
+
+    int32_t n_nodes = 0;
+    int32_t n_leaves = 0;
+    std::array<llama_token, MaxNodes> tokens{};
+    std::array<int32_t, MaxNodes> parent{};
+    std::array<llama_pos, MaxNodes> pos{};
+    std::array<int32_t, MaxNodes> depth{};
+    std::array<uint32_t, MaxNodes> ancestor_mask{};
+    std::array<uint32_t, MaxNodes> leaf_seq_mask{};
+    std::array<int32_t, MaxNodes> leaf_nodes{};
+
+    // Build flat positions, ancestor bitmasks, and leaf seq_id bitmasks in O(B + L * D)
+    // with zero heap allocations. Requires topological order: parent[0] == -1, 0 <= parent[i] < i.
+    void build(const llama_token * toks, const int32_t * parents, int32_t count, llama_pos base_pos) {
+        require(count >= 1 && count <= MaxNodes, "FlatTreeBatch node count out of range");
+        require(parents[0] == -1, "FlatTreeBatch root must have parent == -1");
+        n_nodes = count;
+        n_leaves = 0;
+
+        std::array<uint8_t, MaxNodes> has_child{};
+        for (int32_t i = 0; i < count; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            tokens[idx] = toks[i];
+            parent[idx] = parents[i];
+            leaf_seq_mask[idx] = 0u;
+            if (i == 0) {
+                depth[0] = 0;
+                pos[0] = base_pos;
+                ancestor_mask[0] = 1u;
+            } else {
+                const int32_t p = parents[i];
+                require(p >= 0 && p < i, "FlatTreeBatch parents must be in topological order");
+                has_child[static_cast<size_t>(p)] = 1u;
+                depth[idx] = depth[static_cast<size_t>(p)] + 1;
+                pos[idx] = pos[static_cast<size_t>(p)] + 1;
+                ancestor_mask[idx] = ancestor_mask[static_cast<size_t>(p)] | (1u << i);
+            }
+        }
+
+        // Assign contiguous leaf seq_ids 0..L-1 and propagate up root-to-leaf paths in O(L * D).
+        for (int32_t i = 0; i < count; ++i) {
+            if (!has_child[static_cast<size_t>(i)]) {
+                const int32_t seq_id = n_leaves++;
+                leaf_nodes[static_cast<size_t>(seq_id)] = i;
+                const uint32_t seq_bit = 1u << seq_id;
+                for (int32_t u = i; u >= 0; u = parent[static_cast<size_t>(u)]) {
+                    leaf_seq_mask[static_cast<size_t>(u)] |= seq_bit;
+                }
+            }
+        }
+    }
+
+    void build_from_tree(const HybridOptTree & tree, llama_pos base_pos) {
+        require(tree.n_nodes >= 1 && tree.n_nodes <= MaxNodes, "HybridOptTree exceeds FlatTreeBatch capacity");
+        std::array<llama_token, MaxNodes> toks{};
+        std::array<int32_t, MaxNodes> pars{};
+        for (int32_t i = 0; i < tree.n_nodes; ++i) {
+            toks[static_cast<size_t>(i)] = tree.nodes[static_cast<size_t>(i)].token;
+            pars[static_cast<size_t>(i)] = tree.nodes[static_cast<size_t>(i)].parent;
+        }
+        build(toks.data(), pars.data(), tree.n_nodes, base_pos);
+    }
+
+    int32_t winning_seq_for_node(int32_t node_idx) const {
+        require(node_idx >= 0 && node_idx < n_nodes, "FlatTreeBatch node index out of range");
+        const uint32_t mask = leaf_seq_mask[static_cast<size_t>(node_idx)];
+        require(mask != 0u, "FlatTreeBatch node has empty leaf_seq_mask");
+        return static_cast<int32_t>(lowest_bit(mask));
+    }
+
+    llama_pos keep_end_for_node(int32_t node_idx) const {
+        require(node_idx >= 0 && node_idx < n_nodes, "FlatTreeBatch node index out of range");
+        return pos[static_cast<size_t>(node_idx)] + 1;
+    }
+};
+
+// ============================================================================
+// 4. Closed-Loop Adaptive Speculation Depth & Tree Budget Controller
+//    (EWMA Acceptance Rate + Roofline Latency Model + High-Entropy Auto-Bypass)
+// ============================================================================
+
+struct SpecDecision {
+    int32_t budget = 0;
+    int32_t depth = 0;
+    bool is_probe = false;
+    bool is_bypass = false;
+    double predicted_tps = 0.0;
+};
+
+struct AdaptiveSpecConfig {
+    float alpha_ewma_decay = 0.25f;
+    float latency_ewma_decay = 0.20f;
+    float initial_alpha = 0.55f;
+    float bypass_alpha_threshold = 0.22f;
+    int32_t probe_interval = 8;
+    int32_t max_budget = 16;
+    int32_t max_depth = 6;
+    double initial_verify_base_ms = 10.0;
+    double initial_verify_slope_ms = 0.25;
+    double initial_draft_per_depth_ms = 0.60;
+};
+
+class AdaptiveSpecController {
+public:
+    explicit AdaptiveSpecController(const AdaptiveSpecConfig & cfg = {})
+        : cfg_(cfg),
+          ewma_alpha_(cfg.initial_alpha),
+          verify_base_ms_(cfg.initial_verify_base_ms),
+          verify_slope_ms_(cfg.initial_verify_slope_ms),
+          draft_per_depth_ms_(cfg.initial_draft_per_depth_ms) {}
+
+    // Predict expected accepted draft tokens for tree budget B and max depth D under acceptance rate alpha.
+    static double expected_accepted(int32_t budget, int32_t depth, double alpha) {
+        if (budget <= 0 || depth <= 0 || alpha <= 0.0) return 0.0;
+        const double a = std::clamp(alpha, 0.0, 0.9999);
+        const double avg_width = std::max(1.0, static_cast<double>(budget) / static_cast<double>(depth));
+        // Effective per-level acceptance boosted by branching with diminishing returns.
+        const double w_eff = 1.0 + 0.65 * std::log(1.0 + std::max(0.0, avg_width - 1.0));
+        const double a_eff = 1.0 - std::pow(1.0 - a, w_eff);
+        if (a_eff > 0.9995) {
+            return static_cast<double>(depth);
+        }
+        return a_eff * (1.0 - std::pow(a_eff, static_cast<double>(depth))) / (1.0 - a_eff);
+    }
+
+    double predict_tps(int32_t budget, int32_t depth, double alpha) const {
+        const double exp_toks = 1.0 + expected_accepted(budget, depth, alpha);
+        const double draft_ms = (budget > 0) ? (draft_per_depth_ms_ * static_cast<double>(depth)) : 0.0;
+        // Roofline verify latency: flat memory-bound base + marginal compute slope above batch 1.
+        const double verify_ms = verify_base_ms_ + verify_slope_ms_ * static_cast<double>(budget);
+        const double total_ms = std::max(1.0e-3, draft_ms + verify_ms);
+        return (1000.0 * exp_toks) / total_ms;
+    }
+
+    SpecDecision select(int32_t budget_cap = 31, int32_t depth_cap = 8) {
+        const int32_t b_max = std::min(cfg_.max_budget, budget_cap);
+        const int32_t d_max = std::min(cfg_.max_depth, depth_cap);
+
+        const double tps_bypass = predict_tps(0, 0, ewma_alpha_);
+        SpecDecision best{0, 0, false, true, tps_bypass};
+
+        // Candidate (B, D) menu spanning linear chains and branching OPT-Trees.
+        static constexpr std::array<std::pair<int32_t, int32_t>, 10> kMenu = {{
+            {2, 2}, {3, 3}, {4, 4}, {6, 4}, {8, 4},
+            {8, 5}, {10, 5}, {12, 5}, {16, 6}, {20, 6}
+        }};
+
+        if (ewma_alpha_ >= cfg_.bypass_alpha_threshold && b_max >= 2 && d_max >= 1) {
+            for (const auto & item : kMenu) {
+                const int32_t b = std::min(item.first, b_max);
+                const int32_t d = std::min({item.second, d_max, b});
+                if (b <= 0 || d <= 0) continue;
+                const double tps = predict_tps(b, d, ewma_alpha_);
+                if (tps > best.predicted_tps * 1.01) {
+                    best = {b, d, false, false, tps};
+                }
+            }
+        }
+
+        if (best.budget == 0) {
+            ++consecutive_bypass_;
+            ++bypass_steps_;
+            if (cfg_.probe_interval > 0 && b_max >= 2 && d_max >= 1 &&
+                (consecutive_bypass_ % cfg_.probe_interval) == 0) {
+                ++probe_steps_;
+                return {2, std::min(2, d_max), true, false, predict_tps(2, std::min(2, d_max), ewma_alpha_)};
+            }
+        } else {
+            consecutive_bypass_ = 0;
+        }
+        return best;
+    }
+
+    void observe(int32_t drafted, int32_t accepted, double draft_ms, double verify_ms,
+                 int32_t batch_nodes, int32_t depth_used, bool was_probe = false) {
+        ++total_steps_;
+        const double l_decay = static_cast<double>(cfg_.latency_ewma_decay);
+        if (batch_nodes <= 1) {
+            if (verify_ms > 0.0) {
+                verify_base_ms_ = (1.0 - l_decay) * verify_base_ms_ + l_decay * verify_ms;
+            }
+            return;
+        }
+        const int32_t extra_nodes = batch_nodes - 1;
+        if (verify_ms > 0.0 && extra_nodes > 0) {
+            const double obs_slope = std::max(0.0, (verify_ms - verify_base_ms_) / static_cast<double>(extra_nodes));
+            verify_slope_ms_ = (1.0 - l_decay) * verify_slope_ms_ + l_decay * obs_slope;
+        }
+        if (draft_ms >= 0.0 && depth_used > 0) {
+            const double obs_draft = draft_ms / static_cast<double>(depth_used);
+            draft_per_depth_ms_ = (1.0 - l_decay) * draft_per_depth_ms_ + l_decay * obs_draft;
+        }
+        if (drafted > 0) {
+            // Effective per-step acceptance estimate from (accepted, depth_used).
+            const double denom = static_cast<double>(std::max(1, depth_used));
+            const double obs_alpha = std::clamp(static_cast<double>(accepted) / denom, 0.0, 1.0);
+            // Faster recovery on positive probe hits after a high-entropy bypass.
+            const double decay = (was_probe && obs_alpha >= 0.5)
+                ? std::max(0.6, static_cast<double>(cfg_.alpha_ewma_decay))
+                : static_cast<double>(cfg_.alpha_ewma_decay);
+            ewma_alpha_ = (1.0 - decay) * ewma_alpha_ + decay * obs_alpha;
+        }
+    }
+
+    double ewma_alpha() const { return ewma_alpha_; }
+    double verify_base_ms() const { return verify_base_ms_; }
+    double verify_slope_ms() const { return verify_slope_ms_; }
+    double draft_per_depth_ms() const { return draft_per_depth_ms_; }
+    int32_t total_steps() const { return total_steps_; }
+    int32_t bypass_steps() const { return bypass_steps_; }
+    int32_t probe_steps() const { return probe_steps_; }
+
+private:
+    AdaptiveSpecConfig cfg_;
+    double ewma_alpha_ = 0.55;
+    double verify_base_ms_ = 10.0;
+    double verify_slope_ms_ = 0.25;
+    double draft_per_depth_ms_ = 0.60;
+    int32_t consecutive_bypass_ = 0;
+    int32_t total_steps_ = 0;
+    int32_t bypass_steps_ = 0;
+    int32_t probe_steps_ = 0;
+};
+
+#ifndef PHOTON_HIERGEN_STANDALONE_R12
 static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama_model * model,
                     const std::vector<llama_token> & prompt, int budget, int threads,
                     llama_sampler * sampler, const TextBoundary & boundary,
@@ -794,20 +1754,30 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const bool stochastic = sampling.temperature > 0.0f;
         std::mt19937_64 rng(sampling.seed);
         bool has_rolled_over = false;
+        SparseSamplerWorkspace sparse_ws;
+        SparseDist sparse_target;
+        std::array<SparseDist, 32> sparse_drafts;
+        SparseSamplerParams sparse_params;
+        sparse_params.temperature = stochastic ? sampling.temperature : 1.0f;
+        sparse_params.top_p = sampling.top_p;
+        if (stochastic) {
+            sparse_ws.reserve(vocabulary);
+        }
         const auto sample_next = [&]() -> llama_token {
             if (response.active()) {
                 return response.sample(local, sampler, vocabulary);
             }
             if (stochastic) {
-                const auto p = softmax_top_p(local.logits(vocabulary), sampling.temperature, sampling.top_p);
-                return sample_categorical(p, rng);
+                const auto row = local.logits(vocabulary);
+                sparse_ws.build_sparse_dist(row.data(), vocabulary, sparse_params, sparse_target);
+                return SparseSamplerWorkspace::sample_categorical(sparse_target, rng);
             }
             return local.sample(nullptr, vocabulary, {});
         };
-        const auto greedy_argmax = [](const std::vector<float> & row) -> llama_token {
-            const auto best = std::max_element(row.begin(), row.end());
+        const auto greedy_argmax_ptr = [vocabulary](const float * row) -> llama_token {
+            const float * best = std::max_element(row, row + vocabulary);
             require(std::isfinite(*best), "model returned a non-finite logit");
-            return static_cast<llama_token>(best - row.begin());
+            return static_cast<llama_token>(best - row);
         };
 
         llama_token token = sample_next();
@@ -866,22 +1836,19 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             std::vector<llama_token> verify_tokens;
             verify_tokens.reserve(static_cast<size_t>(k) + 1);
             verify_tokens.push_back(token);
-            std::vector<std::vector<double>> draft_probs;
-            if (stochastic) {
-                draft_probs.reserve(k);
-            }
             for (int j = 0; j < k; ++j) {
                 if (stochastic) {
-                    auto q = softmax_top_p(draft_logits[j], sampling.temperature, sampling.top_p);
-                    verify_tokens.push_back(sample_categorical(q, rng));
-                    draft_probs.push_back(std::move(q));
+                    sparse_ws.build_sparse_dist(draft_logits[j].data(), vocabulary, sparse_params,
+                                                sparse_drafts[static_cast<size_t>(j)]);
+                    verify_tokens.push_back(
+                        SparseSamplerWorkspace::sample_categorical(sparse_drafts[static_cast<size_t>(j)], rng));
                 } else {
-                    verify_tokens.push_back(greedy_argmax(draft_logits[j]));
+                    verify_tokens.push_back(greedy_argmax_ptr(draft_logits[j].data()));
                 }
             }
 
             const llama_pos pos_before = local.position;
-            const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
+            const auto target_views = local.verify_batch_zero_copy(verify_tokens.data(), k + 1);
             local_peak = std::max(local_peak, static_cast<int>(local.position));
             ++mtp_verify_batches;
             mtp_drafted += k;
@@ -895,18 +1862,21 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 llama_token verified_tok = LLAMA_TOKEN_NULL;
                 bool match = false;
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[j], sampling.temperature, sampling.top_p);
-                    const auto & q = draft_probs[j];
+                    sparse_ws.build_sparse_dist(target_views[static_cast<size_t>(j)], vocabulary,
+                                                sparse_params, sparse_target);
+                    const SparseDist & q = sparse_drafts[static_cast<size_t>(j)];
+                    const double p_x = static_cast<double>(sparse_target.prob_of(draft_tok));
+                    const double q_x = static_cast<double>(q.prob_of(draft_tok));
                     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
-                    if (q[draft_tok] > 0.0 && u * q[draft_tok] <= p[draft_tok]) {
+                    if (q_x > 0.0 && u * q_x <= p_x) {
                         verified_tok = draft_tok;
                         match = true;
                     } else {
-                        verified_tok = sample_residual(p, q, rng);
+                        verified_tok = sparse_ws.sample_residual(sparse_target, q, rng);
                         match = false;
                     }
                 } else {
-                    verified_tok = greedy_argmax(target_logits[j]);
+                    verified_tok = greedy_argmax_ptr(target_views[static_cast<size_t>(j)]);
                     match = (verified_tok == draft_tok);
                 }
                 sampled_last = Clock::now();
@@ -947,10 +1917,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 token = next_token;
             } else {
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[k], sampling.temperature, sampling.top_p);
-                    next_token = sample_categorical(p, rng);
+                    sparse_ws.build_sparse_dist(target_views[static_cast<size_t>(k)], vocabulary,
+                                                sparse_params, sparse_target);
+                    next_token = SparseSamplerWorkspace::sample_categorical(sparse_target, rng);
                 } else {
-                    next_token = greedy_argmax(target_logits[k]);
+                    next_token = greedy_argmax_ptr(target_views[static_cast<size_t>(k)]);
                 }
                 sampled_last = Clock::now();
                 tokens.push_back(next_token);
@@ -990,3 +1961,4 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     return result;
 }
+#endif // !PHOTON_HIERGEN_STANDALONE_R12

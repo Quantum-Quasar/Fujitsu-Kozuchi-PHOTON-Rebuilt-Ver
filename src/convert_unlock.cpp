@@ -627,16 +627,21 @@ class Session {
 public:
     Session(llama_model * model, int limit, int threads, bool embeddings = true, uint32_t max_outputs = 0,
             int rollback = 0, bool compact_kv = false, ggml_backend_sched_eval_callback callback = nullptr,
-            void * callback_data = nullptr)
+            void * callback_data = nullptr, uint32_t max_seqs = 1)
         : ctx(nullptr, llama_free), batch(nullptr, llama_batch_ext_free) {
         width = llama_model_n_embd_inp(model);
         embeddings_enabled = embeddings;
         use_projected_hidden = embeddings && llama_model_n_embd_out(model) != width;
         capture_projected_hidden = use_projected_hidden;
+        seq_capacity = std::max<uint32_t>(1, max_seqs);
         auto params = llama_context_default_params();
         params.n_ctx = limit;
         params.n_batch = std::min(limit, 512);
         params.n_ubatch = params.n_batch;
+        params.n_seq_max = seq_capacity;
+        if (seq_capacity > 1) {
+            params.kv_unified = true;
+        }
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         params.n_outputs_max = max_outputs;
         params.n_threads = params.n_threads_batch = threads;
@@ -745,6 +750,97 @@ public:
             result.emplace_back(scores, scores + vocabulary);
         }
         return result;
+    }
+
+    std::array<const float *, 32> verify_batch_zero_copy(const llama_token * tokens, int count) {
+        require(count > 0 && count <= 32, "invalid zero-copy verification batch size");
+        append_draft(tokens, count);
+        std::array<const float *, 32> views{};
+        for (int i = 0; i < count; ++i) {
+            const float * scores = llama_get_logits_ith(ctx.get(), i);
+            require(scores != nullptr, "runtime did not return verification batch logits");
+            views[static_cast<size_t>(i)] = scores;
+        }
+        return views;
+    }
+
+    // Evaluate a flattened speculative draft tree in a single decode pass and return
+    // zero-copy logit pointers directly into llama.cpp's output buffer.
+    std::array<const float *, 32> verify_tree_zero_copy(const llama_token * tokens,
+                                                        const llama_pos * positions,
+                                                        const uint32_t * leaf_seq_masks,
+                                                        int32_t n_nodes,
+                                                        int32_t n_leaves) {
+        require(n_nodes > 0 && n_nodes <= 32 && n_nodes <= batch_size,
+                "invalid tree verification batch node count");
+        require(n_leaves >= 1 && static_cast<uint32_t>(n_leaves) <= seq_capacity,
+                "tree verification leaf count exceeds session n_seq_max");
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        if (position > 0) {
+            for (int32_t s = 1; s < n_leaves; ++s) {
+                llama_memory_seq_cp(mem, 0, s, 0, position);
+            }
+        }
+        llama_batch_ext_clear(batch.get());
+        for (int32_t i = 0; i < n_nodes; ++i) {
+            uint32_t mask = leaf_seq_masks[i];
+            require(mask != 0, "tree batch node has empty leaf_seq_mask");
+            const llama_seq_id first_seq = static_cast<llama_seq_id>(lowest_bit(mask));
+            mask &= (mask - 1u);
+            const int32_t idx = llama_batch_ext_add_token(batch.get(), first_seq, tokens[i]);
+            require(idx >= 0, "could not add tree node token to batch");
+            while (mask != 0) {
+                const llama_seq_id seq = static_cast<llama_seq_id>(lowest_bit(mask));
+                mask &= (mask - 1u);
+                require(llama_batch_ext_add_seq(batch.get(), idx, seq),
+                        "could not attach tree node to leaf sequence");
+            }
+            const llama_pos p[4] = {positions[i], positions[i], positions[i], 0};
+            require(llama_batch_ext_set_pos(batch.get(), idx, p),
+                    "could not set tree node position");
+            require(llama_batch_ext_set_output_logits(batch.get(), idx, true),
+                    "could not request tree node logits");
+        }
+        if (capture_projected_hidden) {
+            projected_hidden.clear();
+        }
+        require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
+                "Inkling tree verification evaluation failed");
+        std::array<const float *, 32> views{};
+        for (int32_t i = 0; i < n_nodes; ++i) {
+            const float * scores = llama_get_logits_ith(ctx.get(), i);
+            require(scores != nullptr, "runtime did not return tree verification logits");
+            views[static_cast<size_t>(i)] = scores;
+        }
+        return views;
+    }
+
+    template <typename TreeBatch>
+    std::array<const float *, 32> verify_tree_zero_copy(const TreeBatch & tree_batch) {
+        return verify_tree_zero_copy(tree_batch.tokens.data(), tree_batch.pos.data(),
+                                     tree_batch.leaf_seq_mask.data(),
+                                     tree_batch.n_nodes, tree_batch.n_leaves);
+    }
+
+    // In-place tree KV compaction: keep only the winning leaf sequence, trim
+    // unaccepted tail positions >= keep_end, and re-canonicalize onto seq_id 0.
+    bool compact_tree_kv(int32_t winning_seq, int32_t keep_end) {
+        require(winning_seq >= 0 && static_cast<uint32_t>(winning_seq) < seq_capacity,
+                "invalid winning sequence id for tree KV compaction");
+        require(keep_end >= 0, "invalid keep_end position for tree KV compaction");
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        llama_memory_seq_keep(mem, winning_seq);
+        if (!llama_memory_seq_rm(mem, winning_seq, keep_end, -1)) {
+            return false;
+        }
+        if (winning_seq != 0) {
+            if (keep_end > 0) {
+                llama_memory_seq_cp(mem, winning_seq, 0, 0, keep_end);
+            }
+            llama_memory_seq_keep(mem, 0);
+        }
+        position = keep_end;
+        return true;
     }
 
     bool truncate(llama_pos pos) {
@@ -934,6 +1030,7 @@ private:
     std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch;
     int width = 0;
     int batch_size = 0;
+    uint32_t seq_capacity = 1;
     bool embeddings_enabled = false;
     bool use_projected_hidden = false;
     bool capture_projected_hidden = false;
