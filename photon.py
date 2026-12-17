@@ -92,7 +92,10 @@ def render_request(render, history, *, header_first=False):
     return request
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False):
+KV_TYPES = ("f16", "q8_0", "q4_0", "iq4_nl")
+
+
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False, kv_type_k=None, kv_type_v=None, block_verify=True, suffix_draft=False, quest_recall=False):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            encoding="utf-8",bufsize=1) as proc:
@@ -107,8 +110,14 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 raise RuntimeError("--header-first requires an α1.4-compatible worker and a bundle with a learned converter")
             if compact_kv and not ready.get("compact_kv"):
                 raise RuntimeError("--compact-kv requires a bundle with learned HierGen weights and a compatible worker")
+            if (kv_type_k is not None or kv_type_v is not None) and not ready.get("asymmetric_kv"):
+                raise RuntimeError("--kv-type-k/--kv-type-v require a bundle with learned HierGen weights and a compatible worker")
             if fast_prefill and not ready.get("fast_prefill"):
                 raise RuntimeError("--fast-prefill requires a bundle with learned HierGen weights and a compatible worker")
+            if suffix_draft and not ready.get("suffix_draft"):
+                raise RuntimeError("--suffix-draft requires a bundle with learned HierGen weights and a compatible worker")
+            if quest_recall and not ready.get("quest_recall"):
+                raise RuntimeError("--quest-recall requires a bundle with learned HierGen weights and a compatible worker")
             history=[]
             while True:
                 if prompt is None:
@@ -131,8 +140,18 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                     request["header_first"] = True
                 if compact_kv:
                     request["compact_kv"] = True
+                if kv_type_k is not None:
+                    request["kv_type_k"] = kv_type_k
+                if kv_type_v is not None:
+                    request["kv_type_v"] = kv_type_v
                 if fast_prefill:
                     request["fast_prefill"] = True
+                if not block_verify:
+                    request["block_verify"] = False
+                if suffix_draft:
+                    request["suffix_draft"] = True
+                if quest_recall:
+                    request["quest_recall"] = True
                 proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
                 proc.stdin.flush()
                 decoder=codecs.getincrementaldecoder("utf-8")("replace")
@@ -180,7 +199,17 @@ def chat_command(argv):
     parser.add_argument("--header-first", action="store_true",
                         help="Prefill eligible chat role tokens before the learned HierGen prefix")
     parser.add_argument("--compact-kv",action="store_true",help="Use Q8_0 K/V cache on the learned HierGen path")
+    parser.add_argument("--kv-type-k",choices=KV_TYPES,default=None,
+                        help="Override Key KV cache quantization type (e.g. q8_0 for KIVI-style asymmetric KV)")
+    parser.add_argument("--kv-type-v",choices=KV_TYPES,default=None,
+                        help="Override Value KV cache quantization type (e.g. q4_0 or iq4_nl for KIVI-style asymmetric KV)")
     parser.add_argument("--fast-prefill",action="store_true",help="Opt in to grouped final-token prefill (can change generated tokens)")
+    parser.add_argument("--no-block-verify",action="store_true",
+                        help="Disable Sun et al. lossless block verification and fall back to token-by-token verification")
+    parser.add_argument("--suffix-draft",action="store_true",
+                        help="Enable linear-chain SuffixDecoding hybrid drafter before MTP")
+    parser.add_argument("--quest-recall",action="store_true",
+                        help="Enable Quest-style per-chunk min/max embedding fallback retrieval")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     parser.add_argument("--verify-cache",action="store_true",
                         help="Recompute full SHA-256 digests of cached payloads on startup")
@@ -189,7 +218,10 @@ def chat_command(argv):
     config=resolve(args.bundle,args.bundle_cache,verify_cache=args.verify_cache)
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
-         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill)
+         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv,
+         fast_prefill=args.fast_prefill, kv_type_k=args.kv_type_k, kv_type_v=args.kv_type_v,
+         block_verify=not args.no_block_verify, suffix_draft=args.suffix_draft,
+         quest_recall=args.quest_recall)
     return 0
 
 

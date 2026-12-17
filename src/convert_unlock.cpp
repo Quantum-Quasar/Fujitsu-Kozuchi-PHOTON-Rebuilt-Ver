@@ -623,11 +623,30 @@ static Model load_model(const fs::path & path, const GpuOptions & options = {}) 
     return model;
 }
 
+// KIVI-inspired asymmetric KV cache type parsing (Liu et al., ICML 2024, arXiv:2402.02750).
+static ggml_type parse_kv_type(const std::string & name) {
+    if (name == "f16")    return GGML_TYPE_F16;
+    if (name == "q8_0")   return GGML_TYPE_Q8_0;
+    if (name == "q4_0")   return GGML_TYPE_Q4_0;
+    if (name == "iq4_nl") return GGML_TYPE_IQ4_NL;
+    throw std::runtime_error("unsupported KV cache type (use f16, q8_0, q4_0, or iq4_nl)");
+}
+
+static const char * kv_type_name(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:    return "f16";
+        case GGML_TYPE_Q8_0:   return "q8_0";
+        case GGML_TYPE_Q4_0:   return "q4_0";
+        case GGML_TYPE_IQ4_NL: return "iq4_nl";
+        default:               return "f16";
+    }
+}
+
 class Session {
 public:
     Session(llama_model * model, int limit, int threads, bool embeddings = true, uint32_t max_outputs = 0,
             int rollback = 0, bool compact_kv = false, ggml_backend_sched_eval_callback callback = nullptr,
-            void * callback_data = nullptr)
+            void * callback_data = nullptr, ggml_type type_k = GGML_TYPE_COUNT, ggml_type type_v = GGML_TYPE_COUNT)
         : ctx(nullptr, llama_free), batch(nullptr, llama_batch_ext_free) {
         width = llama_model_n_embd_inp(model);
         embeddings_enabled = embeddings;
@@ -641,9 +660,15 @@ public:
         params.n_outputs_max = max_outputs;
         params.n_threads = params.n_threads_batch = threads;
         params.n_rs_seq = rollback;
-        if (compact_kv) {
-            params.type_k = GGML_TYPE_Q8_0;
-            params.type_v = GGML_TYPE_Q8_0;
+        const ggml_type resolved_k = (type_k != GGML_TYPE_COUNT)
+            ? type_k : (compact_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
+        const ggml_type resolved_v = (type_v != GGML_TYPE_COUNT)
+            ? type_v : (compact_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
+        if (resolved_k != GGML_TYPE_F16) {
+            params.type_k = resolved_k;
+        }
+        if (resolved_v != GGML_TYPE_F16) {
+            params.type_v = resolved_v;
         }
         params.embeddings = embeddings && !use_projected_hidden;
         params.pooling_type = LLAMA_POOLING_TYPE_NONE;
@@ -1072,6 +1097,8 @@ public:
             }
         }
         archive_end = query_start;
+        query_begin = query_start;
+        query_end_pos = query_end;
         std::unordered_map<std::string, int> query;
         for (int i = query_start; i < query_end; ++i) {
             const auto word = term(prompt[i]);
@@ -1255,6 +1282,7 @@ public:
     }
 
     json restored() const { return restored_ranges; }
+    std::pair<int, int> query_range() const { return {query_begin, query_end_pos}; }
 
     std::pair<int, int> user_header_range() const {
         const auto & s = span();
@@ -2057,6 +2085,8 @@ private:
     mutable bool span_ready = false;
     mutable UserSpan user_span;
     int archive_end = 0;
+    int query_begin = 0;
+    int query_end_pos = 0;
     std::vector<int8_t> matches;
     std::vector<double> weights;
     std::vector<int> win_counts;
@@ -2131,7 +2161,8 @@ struct SamplingParams {
 static json full_context(llama_model * model, const std::vector<llama_token> & prompt,
                          int budget, int threads, llama_sampler * sampler = nullptr,
                          const TextBoundary & boundary = {}, const TokenObserver & observe = {},
-                         ResponseStarts starts = {}, const std::vector<llama_token> & draft = {}) {
+                         ResponseStarts starts = {}, const std::vector<llama_token> & draft = {},
+                         ggml_type kv_type_k = GGML_TYPE_COUNT, ggml_type kv_type_v = GGML_TYPE_COUNT) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     double prefill_seconds = 0;
@@ -2144,17 +2175,21 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
     int room = std::min(budget, 512);
     std::unique_ptr<Session> target;
     bool compact_kv = false;
+    ggml_type active_k = kv_type_k;
+    ggml_type active_v = kv_type_v;
     const auto allocate = [&](int snapshots) {
         target.reset();
         const int limit = static_cast<int>(prompt.size()) + room;
         try {
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
+            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv,
+                                               nullptr, nullptr, active_k, active_v);
         } catch (const std::runtime_error &) {
-            if (compact_kv) {
+            if (compact_kv || active_k != GGML_TYPE_COUNT || active_v != GGML_TYPE_COUNT) {
                 throw;
             }
             compact_kv = true;
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
+            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv,
+                                               nullptr, nullptr, active_k, active_v);
         }
         const auto before_prefill = Clock::now();
         target->append(prompt.data(), prompt.size());
@@ -2231,7 +2266,14 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
             {"first_seconds", std::chrono::duration<double>(sampled_first - started).count()},
             {"decode_seconds", std::chrono::duration<double>(sampled_last - sampled_first).count()},
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
-            {"kv_type", compact_kv ? "q8_0" : "f16"}};
+            {"kv_type", (active_k != GGML_TYPE_COUNT || active_v != GGML_TYPE_COUNT)
+                ? ((active_k == active_v)
+                    ? std::string(kv_type_name(active_k == GGML_TYPE_COUNT ? GGML_TYPE_F16 : active_k))
+                    : (std::string(kv_type_name(active_k == GGML_TYPE_COUNT ? GGML_TYPE_F16 : active_k)) + "/" +
+                       kv_type_name(active_v == GGML_TYPE_COUNT ? GGML_TYPE_F16 : active_v)))
+                : std::string(compact_kv ? "q8_0" : "f16")},
+            {"kv_type_k", kv_type_name(active_k != GGML_TYPE_COUNT ? active_k : (compact_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16))},
+            {"kv_type_v", kv_type_name(active_v != GGML_TYPE_COUNT ? active_v : (compact_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16))}};
 }
 
 static json recgen(Weights & weights, llama_model * model, const std::vector<llama_token> & prompt,
@@ -2436,10 +2478,13 @@ public:
                   const TokenObserver & observe = {}, ResponseStarts starts = {},
                   SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                   bool header_first = false, int inkling_header_begin = -1, bool compact_kv = false,
-                  bool fast_prefill = false) {
+                  bool fast_prefill = false, ggml_type kv_type_k = GGML_TYPE_COUNT,
+                  ggml_type kv_type_v = GGML_TYPE_COUNT, bool block_verify = true,
+                  bool suffix_draft = false, bool quest_recall = false) {
         if (learned) {
             return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
-                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin, true, compact_kv, fast_prefill);
+                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin,
+                           true, compact_kv, fast_prefill, kv_type_k, kv_type_v, block_verify, suffix_draft, 4, quest_recall);
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -2929,11 +2974,15 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
                 {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()},
-                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
+                {"compact_kv", runtime.supports_compact_kv()}, {"asymmetric_kv", runtime.supports_compact_kv()},
+                {"fast_prefill", runtime.supports_compact_kv()}, {"block_verify", true},
+                {"suffix_draft", runtime.supports_compact_kv()}, {"quest_recall", runtime.supports_compact_kv()}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
         bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
+        bool block_verify = true, suffix_draft = false, quest_recall = false;
+        ggml_type kv_type_k = GGML_TYPE_COUNT, kv_type_v = GGML_TYPE_COUNT;
         int inkling_header_begin = -1;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
@@ -3011,9 +3060,19 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     "header-first requires a portable bundle with a learned converter");
             compact_kv = request.value("compact_kv", false);
             fast_prefill = request.value("fast_prefill", false);
-            require(!(compact_kv || fast_prefill) ||
+            if (request.contains("kv_type_k") && !request.at("kv_type_k").is_null()) {
+                kv_type_k = parse_kv_type(request.at("kv_type_k").get<std::string>());
+            }
+            if (request.contains("kv_type_v") && !request.at("kv_type_v").is_null()) {
+                kv_type_v = parse_kv_type(request.at("kv_type_v").get<std::string>());
+            }
+            block_verify = request.value("block_verify", true);
+            suffix_draft = request.value("suffix_draft", false);
+            quest_recall = request.value("quest_recall", false);
+            const bool custom_kv = (kv_type_k != GGML_TYPE_COUNT || kv_type_v != GGML_TYPE_COUNT);
+            require(!(compact_kv || custom_kv || fast_prefill || suffix_draft || quest_recall) ||
                     (runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
-                    "compact-kv and fast-prefill require the learned HierGen generation path");
+                    "compact-kv, asymmetric-kv, fast-prefill, suffix-draft, and quest-recall require the learned HierGen generation path");
             framed = request.value("framed", false);
             stop_at_text_end = request.value("stop_at_text_end", !framed);
             temperature = request.at("temperature").get<float>();
@@ -3124,7 +3183,8 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 : reference
                     ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
                     : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
-                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill);
+                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin,
+                                       compact_kv, fast_prefill, kv_type_k, kv_type_v, block_verify, suffix_draft, quest_recall);
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }
