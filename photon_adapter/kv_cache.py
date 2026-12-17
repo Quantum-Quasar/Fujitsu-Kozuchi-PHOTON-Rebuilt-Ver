@@ -1,5 +1,25 @@
-"""Helpers for 500xCompressor-style KV injection (keep memory slots only)."""
+"""Helpers for 500xCompressor-style KV injection and batched EOS compaction."""
 from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+
+
+def _repack_cache(legacy_tuple: tuple, original_was_dynamic: bool):
+    if not original_was_dynamic:
+        return legacy_tuple
+    try:
+        from transformers import DynamicCache
+    except ImportError:
+        return legacy_tuple
+
+    if hasattr(DynamicCache, "from_legacy_cache"):
+        return DynamicCache.from_legacy_cache(legacy_tuple)
+    cache = DynamicCache()
+    for layer_idx, (key, value) in enumerate(legacy_tuple):
+        cache.update(key, value, layer_idx)
+    return cache
 
 
 def keep_last_kv(past_key_values, keep: int):
@@ -38,3 +58,37 @@ def keep_last_kv(past_key_values, keep: int):
     for layer_idx, (key, value) in enumerate(trimmed_t):
         cache.update(key, value, layer_idx)
     return cache
+
+
+def select_batch_kv(past_key_values, keep_indices: Sequence[int] | np.ndarray):
+    """Select active batch rows along axis 0 from ``past_key_values`` (NumPy, Torch, or DynamicCache).
+
+    Used during batched greedy decoding to compact out rows that have emitted EOS so
+    subsequent decode steps only compute on remaining active rows.
+    """
+    if past_key_values is None:
+        return None
+
+    idx_list = [int(i) for i in (keep_indices.tolist() if isinstance(keep_indices, np.ndarray) else keep_indices)]
+    if not idx_list:
+        raise ValueError("keep_indices must be non-empty")
+
+    is_dynamic = hasattr(past_key_values, "to_legacy_cache")
+    legacy = past_key_values.to_legacy_cache() if is_dynamic else past_key_values
+
+    selected = []
+    for layer in legacy:
+        if not (isinstance(layer, (tuple, list)) and len(layer) >= 2):
+            raise TypeError(f"unsupported past_key_values layer type: {type(layer)}")
+        key, value = layer[0], layer[1]
+        if isinstance(key, np.ndarray):
+            idx_np = np.asarray(idx_list, dtype=np.int64)
+            selected.append((np.ascontiguousarray(key[idx_np]), np.ascontiguousarray(value[idx_np])))
+        else:
+            # PyTorch tensor (or tensor-like with .device / index_select).
+            import torch
+
+            idx_t = torch.tensor(idx_list, dtype=torch.long, device=key.device)
+            selected.append((key.index_select(0, idx_t), value.index_select(0, idx_t)))
+
+    return _repack_cache(tuple(selected), original_was_dynamic=is_dynamic)

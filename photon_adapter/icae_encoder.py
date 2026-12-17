@@ -1,7 +1,10 @@
-"""ICAE-style encoder: frozen LLM + LoRA + learnable memory token embeddings.
+"""ICAE-style encoder: frozen LLM + LoRA/VeRA/SVFT + learnable memory token embeddings.
 
-Memory slots are the last-k hidden states after running
-[context embeddings || memory token embeddings] through the LoRA-adapted LLM.
+Memory slots are either:
+  - ``encoder_kind="icae"`` (default): the last-k hidden states after running
+    [context embeddings || memory token embeddings] through the adapted LLM.
+  - ``encoder_kind="perceiver"``: O(L * M) Perceiver cross-attention bottleneck
+    from M learnable latents into L context embeddings.
 """
 from __future__ import annotations
 
@@ -15,8 +18,15 @@ except ImportError as error:  # pragma: no cover
 else:
     _IMPORT_ERROR = None
 
+from photon_adapter.encoder import PerceiverEncoder
 from photon_adapter.kv_cache import keep_last_kv
-from photon_adapter.lora_inject import inject_lora_attention, set_lora_enabled
+from photon_adapter.lora import AdapterConfig
+from photon_adapter.lora_inject import (
+    inject_adapter_attention,
+    merge_adapters,
+    set_lora_enabled,
+    unmerge_adapters,
+)
 
 
 def _require_torch():
@@ -35,6 +45,12 @@ if nn is not None:
             lora_rank: int = 8,
             lora_alpha: float = 16.0,
             inject: str = "soft_prompt",
+            *,
+            adapter_type: str = "lora",
+            adapter_config: AdapterConfig | None = None,
+            encoder_kind: str = "icae",
+            perceiver_heads: int = 8,
+            perceiver_layers: int = 2,
         ):
             _require_torch()
             super().__init__()
@@ -42,21 +58,52 @@ if nn is not None:
                 raise ValueError("soft_tokens must be >= 1")
             if inject not in {"soft_prompt", "kv"}:
                 raise ValueError("inject must be soft_prompt or kv")
+            if encoder_kind not in {"icae", "perceiver"}:
+                raise ValueError("encoder_kind must be icae or perceiver")
             self.width = width
             self.soft_tokens = soft_tokens
             self.inject = inject
+            self.encoder_kind = encoder_kind
             self.model = model
             self.memory_embeddings = nn.Parameter(torch.randn(soft_tokens, width) * 0.02)
             # Special control tokens for decoder-side AE / isolated QA (ICAE [AE]).
             self.ae_embedding = nn.Parameter(torch.randn(width) * 0.02)
             self.qa_embedding = nn.Parameter(torch.randn(width) * 0.02)
-            self.lora_modules = inject_lora_attention(model, rank=lora_rank, alpha=lora_alpha)
+            self.perceiver: PerceiverEncoder | None = None
+            if encoder_kind == "perceiver":
+                self.perceiver = PerceiverEncoder(
+                    width=width,
+                    num_latents=soft_tokens,
+                    heads=perceiver_heads,
+                    layers=perceiver_layers,
+                )
+                self.lora_modules = []
+            elif adapter_config is not None:
+                self.lora_modules = inject_adapter_attention(model, config=adapter_config)
+            else:
+                self.lora_modules = inject_adapter_attention(
+                    model,
+                    adapter_type=adapter_type,
+                    rank=lora_rank,
+                    alpha=lora_alpha,
+                )
 
         def trainable_parameters(self):
             params = [self.memory_embeddings, self.ae_embedding, self.qa_embedding]
+            if self.perceiver is not None:
+                params.extend(list(self.perceiver.parameters()))
             for module in self.lora_modules:
-                params.extend([module.lora_A, module.lora_B])
+                if hasattr(module, "adapter_parameters"):
+                    params.extend(module.adapter_parameters())
+                else:
+                    params.extend([module.lora_A, module.lora_B])
             return params
+
+        def merge_adapters(self) -> None:
+            merge_adapters(self.lora_modules)
+
+        def unmerge_adapters(self) -> None:
+            unmerge_adapters(self.lora_modules)
 
         def _memory_inputs(self, context_embeds: "torch.Tensor") -> "torch.Tensor":
             if context_embeds.ndim != 3:
@@ -68,14 +115,22 @@ if nn is not None:
 
         def encode(self, context_embeds: "torch.Tensor") -> "torch.Tensor":
             """context_embeds: (batch, seq, width) → memory slots (batch, soft_tokens, width)."""
+            if self.perceiver is not None:
+                return self.perceiver(context_embeds)
             inputs = self._memory_inputs(context_embeds)
             set_lora_enabled(self.lora_modules, True)
-            # Encoder path: LoRA on; gradients flow into LoRA + memory embeddings.
+            # Encoder path: adapter on; gradients flow into adapter + memory embeddings.
             hidden = self.model.model(inputs_embeds=inputs, use_cache=False).last_hidden_state
             return hidden[:, -self.soft_tokens :, :]
 
         def encode_kv(self, context_embeds: "torch.Tensor"):
             """Return (past_kv_memory_only, memory_hidden) for KV injection decode."""
+            if self.perceiver is not None:
+                memory = self.perceiver(context_embeds)
+                set_lora_enabled(self.lora_modules, False)
+                out = self.model.model(inputs_embeds=memory, use_cache=True)
+                past = keep_last_kv(out.past_key_values, self.soft_tokens)
+                return past, memory
             inputs = self._memory_inputs(context_embeds)
             set_lora_enabled(self.lora_modules, True)
             # Use the backbone so we get last_hidden_state + past_key_values together.
@@ -105,7 +160,7 @@ if nn is not None:
             lora_modules: list | None = None,
             past_key_values=None,
         ) -> "torch.Tensor":
-            """Run the frozen decoder; disable LoRA so slots stay decoder-compatible."""
+            """Run the frozen decoder; disable adapters so slots stay decoder-compatible."""
             if lora_modules is not None:
                 set_lora_enabled(lora_modules, False)
             return model(
