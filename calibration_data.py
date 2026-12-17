@@ -1,4 +1,5 @@
 """Shared input and sidecar I/O for PHOTON calibrators."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -67,4 +68,11 @@ def write_sidecar(path, source, config, audit, tensors):
         if os.name == "nt":
             os.rename(temporary, path)
         else:
-            os.link(temporary, path)
+            try:
+                os.link(temporary, path)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EXDEV):
+                    raise
+                if path.exists():
+                    raise FileExistsError(path) from exc
+                os.rename(temporary, path)

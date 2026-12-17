@@ -96,6 +96,8 @@ def teacher_targets(model,rows,chunk,tail,device,max_cache_bytes=256<<20):
             ids=torch.tensor(row["ids"],device=device)
             offset=row["prompt_tokens"]
             archived=offset-(tail if tail else offset%chunk)
+            if archived<1:
+                raise ValueError(f"archived prompt prefix must be >= 1 (got {archived})")
             logits=model(input_ids=ids[:-1][None],use_cache=False).logits[0,archived-1:]
             targets.append(logits.detach().clamp(-65000,65000).to("cpu",dtype=torch.float16))
     return targets
@@ -109,6 +111,8 @@ def nll(model,hierarchy,row,tail,device,teacher=None):
     chunk=hierarchy.chunk
     initial_tail=tail if tail else offset%chunk
     start_archived=offset-initial_tail
+    if start_archived<1:
+        raise ValueError(f"archived prompt prefix must be >= 1 (got {start_archived})")
     archived=start_archived
     partial=archived%chunk
     current=embeddings[archived:offset]

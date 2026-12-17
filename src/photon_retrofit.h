@@ -250,7 +250,9 @@ static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & wei
         local.reset();
         auto slots = omit_initial_prefix && fine_encoder.position == 0 ? Rows{} : fine.condition(local_parent());
         slots.insert(slots.end(), raw.begin(), raw.end());
-        local.append_latents(slots);
+        if (!slots.empty()) {
+            local.append_latents(slots);
+        }
     };
 
     const int complete = static_cast<int>(prompt.size()) / fine.chunk;

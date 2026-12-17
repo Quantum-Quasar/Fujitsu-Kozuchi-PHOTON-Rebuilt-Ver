@@ -154,7 +154,10 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                     raise RuntimeError("Shino Engine worker exited during generation")
                 if prompt is not None:break
         finally:
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:

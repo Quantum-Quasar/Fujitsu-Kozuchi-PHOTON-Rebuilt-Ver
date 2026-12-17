@@ -76,6 +76,31 @@ static int argument(const char * value, int min, int max) {
     return number;
 }
 
+static std::vector<ggml_backend_dev_t> cuda_devices() {
+    std::vector<ggml_backend_dev_t> devices;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        const auto device = ggml_backend_dev_get(i);
+        if (std::string(ggml_backend_dev_name(device)).rfind("CUDA", 0) == 0) {
+            devices.push_back(device);
+        }
+    }
+    return devices;
+}
+
+static std::vector<ggml_backend_dev_t> projection_gpu_devices(bool allow_any_gpu) {
+    auto devices = cuda_devices();
+    if (devices.empty() && allow_any_gpu) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto device = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(device);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                devices.push_back(device);
+            }
+        }
+    }
+    return devices;
+}
+
 // Read only the GGUF directory. Each embedding row is read on demand from the
 // same file that supplies the original quantized MoE and attention tensors.
 class Weights {
@@ -157,6 +182,7 @@ public:
             if (encoded_scratch.size() < row_bytes) {
                 encoded_scratch.resize(row_bytes);
             }
+            file.clear();
             file.seekg(static_cast<std::streamoff>(pos));
             require(bool(file.read(encoded_scratch.data(), row_bytes)), "could not read token embedding");
             src = encoded_scratch.data();
@@ -210,6 +236,7 @@ public:
                     "invalid source token normalization");
             const auto type = gguf_get_tensor_type(header.get(), norm);
             std::vector<char> data(ggml_row_size(type, width));
+            file.clear();
             file.seekg(gguf_get_data_offset(header.get()) + gguf_get_tensor_offset(header.get(), norm));
             require(bool(file.read(data.data(), data.size())), "could not read source token normalization");
             embedding_norm.resize(width);
@@ -284,7 +311,14 @@ public:
         result.reserve(count);
         for (int i = 0; i < count; ++i) {
             const float * row = out_flat.data() + static_cast<size_t>(i) * out_rows;
-            result.emplace_back(row, row + vocabulary);
+            std::vector<float> logits_row(row, row + vocabulary);
+            if (out_logit_softcap > 0.0f) {
+                const float cap = out_logit_softcap;
+                for (float & v : logits_row) {
+                    v = std::tanh(v / cap) * cap;
+                }
+            }
+            result.push_back(std::move(logits_row));
         }
         return result;
     }
@@ -293,6 +327,9 @@ public:
     int width = 0;
     bool token_conditioned = false;
     bool prefer_gpu_projection = false;
+    int preferred_main_gpu = 0;
+    bool prefer_any_gpu = false;
+    std::string mtp_projection_device;
     json identity;
 
 private:
@@ -303,6 +340,18 @@ private:
         std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
             gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
         require(bool(header), "could not read GGUF metadata for MTP output projection");
+        float local_softcap = 0.0f;
+        const auto arch_key = gguf_find_key(header.get(), "general.architecture");
+        if (arch_key >= 0 && gguf_get_kv_type(header.get(), arch_key) == GGUF_TYPE_STRING) {
+            const std::string arch = gguf_get_val_str(header.get(), arch_key);
+            const auto softcap_key = gguf_find_key(header.get(), (arch + ".final_logit_softcapping").c_str());
+            if (softcap_key >= 0 && gguf_get_kv_type(header.get(), softcap_key) == GGUF_TYPE_FLOAT32) {
+                const float cap = gguf_get_val_f32(header.get(), softcap_key);
+                if (std::isfinite(cap) && cap > 0.0f) {
+                    local_softcap = cap;
+                }
+            }
+        }
         int64_t index = gguf_find_tensor(header.get(), "output.weight");
         if (index < 0) {
             index = gguf_find_tensor(header.get(), "token_embd.weight");
@@ -312,10 +361,10 @@ private:
         require(shape[0] == width && shape[1] > 0 && shape[2] == 1 && shape[3] == 1,
                 "unsupported output projection shape");
         const ggml_type w_type = gguf_get_tensor_type(header.get(), index);
-        out_rows = shape[1];
+        const int64_t local_rows = shape[1];
         const size_t data_offset = gguf_get_data_offset(header.get());
         const size_t w_offset = data_offset + gguf_get_tensor_offset(header.get(), index);
-        const size_t w_bytes = ggml_row_size(w_type, width) * static_cast<size_t>(out_rows);
+        const size_t w_bytes = ggml_row_size(w_type, width) * static_cast<size_t>(local_rows);
         const auto file_size = fs::file_size(path);
         require(w_offset <= file_size && w_bytes <= file_size - w_offset,
                 "output projection tensor extends beyond GGUF");
@@ -326,44 +375,82 @@ private:
         ggml_type bias_type = GGML_TYPE_F32;
         if (bias_index >= 0) {
             const auto * bshape = gguf_get_tensor_ne(header.get(), bias_index);
-            require(bshape[0] == out_rows && bshape[1] == 1 && bshape[2] == 1 && bshape[3] == 1,
+            require(bshape[0] == local_rows && bshape[1] == 1 && bshape[2] == 1 && bshape[3] == 1,
                     "unsupported output.bias shape");
             bias_type = gguf_get_tensor_type(header.get(), bias_index);
             bias_offset = data_offset + gguf_get_tensor_offset(header.get(), bias_index);
-            bias_bytes = ggml_row_size(bias_type, out_rows);
+            bias_bytes = ggml_row_size(bias_type, local_rows);
             require(bias_offset <= file_size && bias_bytes <= file_size - bias_offset,
                     "output bias tensor extends beyond GGUF");
         }
 
+        ggml_backend_t local_backend = nullptr;
+        ggml_backend_set_n_threads_t local_set_n_threads = nullptr;
+        ggml_gallocr_t local_galloc = nullptr;
+        ggml_context * local_ctx = nullptr;
+        ggml_backend_buffer_t local_buffer = nullptr;
+        ggml_tensor * local_weight = nullptr;
+        ggml_tensor * local_bias = nullptr;
+        struct OutputProjectionGuard {
+            ggml_backend_t & backend;
+            ggml_gallocr_t & galloc;
+            ggml_context *& ctx;
+            ggml_backend_buffer_t & buffer;
+            bool committed = false;
+            ~OutputProjectionGuard() {
+                if (!committed) {
+                    if (galloc) ggml_gallocr_free(galloc);
+                    if (buffer) ggml_backend_buffer_free(buffer);
+                    if (ctx) ggml_free(ctx);
+                    if (backend) ggml_backend_free(backend);
+                }
+            }
+        } guard{local_backend, local_galloc, local_ctx, local_buffer};
+
         ggml_backend_dev_t dev = nullptr;
+        bool fell_back_to_cpu = false;
         if (prefer_gpu) {
-            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-            if (dev != nullptr) {
-                out_backend = ggml_backend_dev_init(dev, nullptr);
+            const auto gpu_devs = projection_gpu_devices(prefer_any_gpu || any_gpu);
+            if (!gpu_devs.empty()) {
+                const size_t idx = (preferred_main_gpu >= 0 &&
+                                    static_cast<size_t>(preferred_main_gpu) < gpu_devs.size())
+                    ? static_cast<size_t>(preferred_main_gpu)
+                    : 0;
+                dev = gpu_devs[idx];
+                local_backend = ggml_backend_dev_init(dev, nullptr);
+            }
+            if (local_backend == nullptr) {
+                fell_back_to_cpu = true;
             }
         }
-        if (out_backend == nullptr) {
+        if (local_backend == nullptr) {
             dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             require(dev != nullptr, "CPU ggml backend unavailable for MTP output projection");
-            out_backend = ggml_backend_dev_init(dev, nullptr);
-            require(out_backend != nullptr, "could not initialize CPU ggml backend for MTP");
+            local_backend = ggml_backend_dev_init(dev, nullptr);
+            require(local_backend != nullptr, "could not initialize CPU ggml backend for MTP");
+            if (fell_back_to_cpu) {
+                std::cerr << "PHOTON warning: MTP output projection falling back to CPU"
+                          << " (preferred main_gpu=" << preferred_main_gpu << ")\n";
+            }
         }
+        const char * dev_name = ggml_backend_dev_name(dev);
+        std::string local_device_name = dev_name ? std::string(dev_name) : std::string("CPU");
         if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
-            out_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+            local_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
         }
-        out_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(out_backend));
-        require(out_galloc != nullptr, "could not initialize MTP graph allocator");
+        local_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(local_backend));
+        require(local_galloc != nullptr, "could not initialize MTP graph allocator");
 
         ggml_init_params wparams{ggml_tensor_overhead() * 4, nullptr, true};
-        out_ctx = ggml_init(wparams);
-        require(out_ctx != nullptr, "could not initialize MTP weight context");
-        out_weight = ggml_new_tensor_2d(out_ctx, w_type, width, out_rows);
+        local_ctx = ggml_init(wparams);
+        require(local_ctx != nullptr, "could not initialize MTP weight context");
+        local_weight = ggml_new_tensor_2d(local_ctx, w_type, width, local_rows);
         if (bias_index >= 0) {
-            out_bias = ggml_new_tensor_1d(out_ctx, bias_type, out_rows);
+            local_bias = ggml_new_tensor_1d(local_ctx, bias_type, local_rows);
         }
-        out_buffer = ggml_backend_alloc_ctx_tensors(out_ctx, out_backend);
-        require(out_buffer != nullptr, "could not allocate MTP output projection weights");
+        local_buffer = ggml_backend_alloc_ctx_tensors(local_ctx, local_backend);
+        require(local_buffer != nullptr, "could not allocate MTP output projection weights");
 
         const auto load_tensor = [&](ggml_tensor * tensor, size_t file_offset, size_t total_bytes) {
             file.clear();
@@ -379,10 +466,22 @@ private:
                 copied += step_bytes;
             }
         };
-        load_tensor(out_weight, w_offset, w_bytes);
-        if (out_bias) {
-            load_tensor(out_bias, bias_offset, bias_bytes);
+        load_tensor(local_weight, w_offset, w_bytes);
+        if (local_bias) {
+            load_tensor(local_bias, bias_offset, bias_bytes);
         }
+
+        out_backend = local_backend;
+        out_set_n_threads = local_set_n_threads;
+        out_galloc = local_galloc;
+        out_ctx = local_ctx;
+        out_buffer = local_buffer;
+        out_weight = local_weight;
+        out_bias = local_bias;
+        out_rows = local_rows;
+        out_logit_softcap = local_softcap;
+        mtp_projection_device = std::move(local_device_name);
+        guard.committed = true;
     }
 
     bool inkling_input = false;
@@ -406,6 +505,7 @@ private:
     ggml_tensor * out_weight = nullptr;
     ggml_tensor * out_bias = nullptr;
     int64_t out_rows = 0;
+    float out_logit_softcap = 0.0f;
     int out_threads = 0;
     std::vector<uint8_t> out_graph_meta;
     ggml_context * out_graph_ctx = nullptr;
@@ -426,17 +526,6 @@ struct GpuOptions {
     bool tensor_split_set = false;
     std::vector<float> tensor_split;
 };
-
-static std::vector<ggml_backend_dev_t> cuda_devices() {
-    std::vector<ggml_backend_dev_t> devices;
-    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        const auto device = ggml_backend_dev_get(i);
-        if (std::string(ggml_backend_dev_name(device)).rfind("CUDA", 0) == 0) {
-            devices.push_back(device);
-        }
-    }
-    return devices;
-}
 
 struct ModelLayout {
     int physical_layers = 0;
@@ -2221,9 +2310,6 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
         }
         commit(prefix.sample(*target, sampler, vocabulary));
     }
-    if (!stopped && !tokens.empty() && target->position < static_cast<llama_pos>(prompt.size()) + room) {
-        target->step(tokens.back());
-    }
     return {{"mode", "baseline"}, {"tokens", tokens}, {"text", detokenize(vocab, tokens)},
             {"global_positions", target->position}, {"prompt_tokens", prompt.size()}, {"stopped", stopped},
             {"draft_proposed", draft.size()}, {"draft_accepted", accepted},
@@ -2296,10 +2382,14 @@ static json recgen(Weights & weights, llama_model * model, const std::vector<lla
         }
     }
     start_chunk();
-    for (size_t i = complete * chunk; i < prompt.size(); ++i) {
-        states.push_back(local.position == 0 ? weights.embedding(prompt[i]) : local.hidden());
-        local.step(prompt[i]);
-        remember(prompt[i]);
+    const size_t tail_start = static_cast<size_t>(complete) * chunk;
+    if (tail_start < prompt.size()) {
+        const size_t tail_count = prompt.size() - tail_start;
+        for (size_t i = tail_start; i < prompt.size(); ++i) {
+            states.push_back(weights.embedding(prompt[i]));
+            remember(prompt[i]);
+        }
+        local.append(prompt.data() + tail_start, static_cast<int>(tail_count));
     }
 
     std::vector<llama_token> tokens;
@@ -2411,6 +2501,8 @@ public:
                                                   manifest.at("format") == portable_format),
           model(load_checked(options)) {
         weights.prefer_gpu_projection = options.gpu;
+        weights.preferred_main_gpu = options.main_gpu;
+        weights.prefer_any_gpu = any_gpu;
         const auto & version = manifest.at("format");
         if (version == hiergen_format || version == portable_format ||
             version == retrofit_format || version == retrofit_pooling_format ||

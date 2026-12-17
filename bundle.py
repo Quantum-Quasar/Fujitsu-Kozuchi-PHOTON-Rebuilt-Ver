@@ -1,4 +1,5 @@
 """PHOTON v1 single-file container."""
+import errno
 import hashlib
 import json
 import os
@@ -59,9 +60,27 @@ def _build_receipt(folder,entries):
 
 def _write_receipt(folder,entries):
     receipt=_build_receipt(folder,entries)
-    tmp=folder/(RECEIPT_NAME+".tmp")
-    tmp.write_text(json.dumps(receipt,separators=(",",":")),encoding="utf-8")
-    os.replace(tmp,folder/RECEIPT_NAME)
+    payload=json.dumps(receipt,separators=(",",":"))
+    tmp_path=None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=folder,
+            prefix=RECEIPT_NAME+".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path=Path(handle.name)
+            handle.write(payload)
+        os.replace(tmp_path,folder/RECEIPT_NAME)
+        tmp_path=None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _fast_verify_cached(folder,entries):
@@ -148,7 +167,14 @@ def pack(manifest,destination):
         if os.name=="nt":
             os.rename(temporary,destination)
         else:
-            os.link(temporary,destination)
+            try:
+                os.link(temporary,destination)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM,errno.ENOTSUP,getattr(errno,"EOPNOTSUPP",errno.ENOTSUP),errno.EXDEV):
+                    raise
+                if destination.exists():
+                    raise FileExistsError(destination) from exc
+                os.rename(temporary,destination)
     return destination.resolve()
 
 

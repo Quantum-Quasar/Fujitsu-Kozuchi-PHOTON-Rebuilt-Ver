@@ -185,7 +185,10 @@ def train(args, source, source_sha, output):
                     else:
                         serving_result = "candidate_tied"
             finally:
-                engine.stdin.close()
+                try:
+                    engine.stdin.close()
+                except OSError:
+                    pass
                 try:
                     engine.wait(10)
                 except subprocess.TimeoutExpired:

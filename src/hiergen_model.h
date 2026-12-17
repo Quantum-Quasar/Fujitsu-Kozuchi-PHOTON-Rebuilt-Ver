@@ -504,7 +504,13 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
 static std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature, float top_p) {
     require(!logits.empty() && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f,
             "invalid stochastic sampling distribution parameters");
-    const float peak = *std::max_element(logits.begin(), logits.end());
+    float peak = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < logits.size(); ++i) {
+        require(!std::isnan(logits[i]), "model returned a NaN logit");
+        if (logits[i] > peak) {
+            peak = logits[i];
+        }
+    }
     require(std::isfinite(peak), "model returned a non-finite logit");
     const double inv_temp = 1.0 / static_cast<double>(temperature);
     std::vector<double> probs(logits.size(), 0.0);
@@ -805,17 +811,30 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             return local.sample(nullptr, vocabulary, {});
         };
         const auto greedy_argmax = [](const std::vector<float> & row) -> llama_token {
-            const auto best = std::max_element(row.begin(), row.end());
-            require(std::isfinite(*best), "model returned a non-finite logit");
-            return static_cast<llama_token>(best - row.begin());
+            require(!row.empty(), "model returned empty logits");
+            float peak = -std::numeric_limits<float>::infinity();
+            size_t best_idx = 0;
+            for (size_t i = 0; i < row.size(); ++i) {
+                require(!std::isnan(row[i]), "model returned a NaN logit");
+                if (row[i] > peak) {
+                    peak = row[i];
+                    best_idx = i;
+                }
+            }
+            require(std::isfinite(peak), "model returned a non-finite logit");
+            return static_cast<llama_token>(best_idx);
         };
 
-        llama_token token = sample_next();
-        std::vector<float> pending_hidden = local.hidden();
-        sampled_first = sampled_last = Clock::now();
-        tokens.push_back(token);
-        if (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens))) {
-            stopped = true;
+        llama_token token = LLAMA_TOKEN_NULL;
+        std::vector<float> pending_hidden;
+        if (budget > 0) {
+            token = sample_next();
+            pending_hidden = local.hidden();
+            sampled_first = sampled_last = Clock::now();
+            tokens.push_back(token);
+            if (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens))) {
+                stopped = true;
+            }
         }
         while (!stopped && static_cast<int>(tokens.size()) < budget) {
             current.push_back(token);
@@ -977,6 +996,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["mtp_drafted"] = mtp_drafted;
         result["mtp_accepted"] = mtp_accepted;
         result["mtp_verify_batches"] = mtp_verify_batches;
+        if (!weights.mtp_projection_device.empty()) {
+            result["mtp_projection_device"] = weights.mtp_projection_device;
+        }
     }
     if (rendered.end > rendered.begin)
         result["rendered_user_span_tokens"] = rendered.end - rendered.begin;

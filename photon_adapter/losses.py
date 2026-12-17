@@ -104,6 +104,8 @@ def response_ntp_loss(model, conditioned, embeds, ids, response_start: int):
 def response_kl_loss(model, conditioned, embeds, ids, response_start: int,
                      teacher_log_probs=None):
     """KL(student || teacher) on the response span; teacher sees full token embeds."""
+    if response_start < 1:
+        raise ValueError(f"response_start must be >= 1 (got {response_start})")
     _require_torch()
     response_len = len(ids) - response_start
     student_inputs = torch.cat((conditioned, embeds[response_start:-1]), dim=0)
@@ -124,6 +126,8 @@ def response_kl_loss(model, conditioned, embeds, ids, response_start: int,
 def response_ntp_and_kl_loss(model, conditioned, embeds, ids, response_start: int,
                              teacher_log_probs=None):
     """Compute response NTP and KL in a single student forward pass."""
+    if response_start < 1:
+        raise ValueError(f"response_start must be >= 1 (got {response_start})")
     _require_torch()
     response_len = len(ids) - response_start
     student_inputs = torch.cat((conditioned, embeds[response_start:-1]), dim=0)
@@ -186,6 +190,8 @@ def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
     with ``isolated_qa_loss``) and cached ``teacher_logits`` to avoid re-running
     the frozen teacher every step.
     """
+    if response_start < 1:
+        raise ValueError(f"response_start must be >= 1 (got {response_start})")
     _require_torch()
     from photon_adapter.icae_encoder import ICAEEncoder
 
