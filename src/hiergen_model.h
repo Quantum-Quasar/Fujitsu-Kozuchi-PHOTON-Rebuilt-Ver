@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_lowbit_kernels.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -110,6 +112,11 @@ public:
         };
         learned_converter = any_nz(chunk_down) || any_nz(chunk_up) ||
                             any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
+        if (description.value("tmac_q4", false)) {
+            enable_tmac_q4(description.value("tmac_q4_symmetric", false),
+                           description.value("tmac_q4_group_size", 32),
+                           true);
+        }
     }
 
     std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
@@ -152,13 +159,17 @@ public:
                 mean[j] /= sum;
             }
         }
-        auto hidden = multiply(chunk_down, pooled);
+        auto hidden = use_tmac_q4_
+            ? photon_lowbit::tmac_q4_gemv(chunk_down_q4_, pooled)
+            : multiply(chunk_down, pooled);
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto delta = multiply(chunk_up, hidden);
+        const auto delta = use_tmac_q4_
+            ? photon_lowbit::tmac_q4_gemv(chunk_up_q4_, hidden)
+            : multiply(chunk_up, hidden);
         for (int i = 0; i < width; ++i) {
             mean[i] += delta[i];
         }
@@ -167,13 +178,17 @@ public:
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
-        auto hidden = multiply(converter_down, parent);
+        auto hidden = use_tmac_q4_
+            ? photon_lowbit::tmac_q4_gemv(converter_down_q4_, parent)
+            : multiply(converter_down, parent);
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto expanded = multiply(converter_up, hidden);
+        const auto expanded = use_tmac_q4_
+            ? photon_lowbit::tmac_q4_gemv(converter_up_q4_, hidden)
+            : multiply(converter_up, hidden);
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
@@ -206,9 +221,18 @@ public:
             input[i] = hidden[i] / hidden_rms;
             input[width + i] = token_emb[i] / emb_rms;
         }
-        auto latent = multiply(mtp_down, input);
+        auto latent = use_tmac_q4_
+            ? photon_lowbit::tmac_q4_gemv(mtp_down_q4_, input)
+            : multiply(mtp_down, input);
         for (float & value : latent) {
             value = silu(value);
+        }
+        if (use_tmac_q4_) {
+            std::vector<float> states = photon_lowbit::tmac_q4_gemv(mtp_up_q4_, latent, steps * width);
+            for (float & value : states) {
+                value *= hidden_rms;
+            }
+            return states;
         }
         std::vector<float> states(static_cast<size_t>(steps) * width);
         for (int row = 0; row < steps * width; ++row) {
@@ -217,6 +241,55 @@ public:
                 mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
         }
         return states;
+    }
+
+    // Optional T-MAC 4-bit LUT quantization of sidecar projection matrices
+    // (~4-6x smaller memory footprint and fast SIMD LUT-GEMV CPU decode).
+    void enable_tmac_q4(bool symmetric = false, int group_size = 32, bool release_fp32 = true) {
+        if (use_tmac_q4_) {
+            return;
+        }
+        chunk_down_q4_ = photon_lowbit::TMacQ4Matrix::quantize_from_fp32(
+            chunk_down.data(), rank, groups * width, symmetric, group_size);
+        chunk_up_q4_ = photon_lowbit::TMacQ4Matrix::quantize_from_fp32(
+            chunk_up.data(), width, rank, symmetric, group_size);
+        converter_down_q4_ = photon_lowbit::TMacQ4Matrix::quantize_from_fp32(
+            converter_down.data(), rank, width, symmetric, group_size);
+        converter_up_q4_ = photon_lowbit::TMacQ4Matrix::quantize_from_fp32(
+            converter_up.data(), prefix * width, rank, symmetric, group_size);
+        if (mtp_steps > 0) {
+            mtp_down_q4_ = photon_lowbit::TMacQ4Matrix::quantize_from_fp32(
+                mtp_down.data(), mtp_rank, 2 * width, symmetric, group_size);
+            mtp_up_q4_ = photon_lowbit::TMacQ4Matrix::quantize_from_fp32(
+                mtp_up.data(), mtp_steps * width, mtp_rank, symmetric, group_size);
+        }
+        use_tmac_q4_ = true;
+        if (release_fp32) {
+            auto release = [](std::vector<float> & v) {
+                std::vector<float>().swap(v);
+            };
+            release(chunk_down);
+            release(chunk_up);
+            release(converter_down);
+            release(converter_up);
+            release(mtp_down);
+            release(mtp_up);
+        }
+    }
+
+    bool uses_tmac_q4() const {
+        return use_tmac_q4_;
+    }
+
+    size_t projection_memory_bytes() const {
+        if (use_tmac_q4_) {
+            return chunk_down_q4_.memory_bytes() + chunk_up_q4_.memory_bytes() +
+                   converter_down_q4_.memory_bytes() + converter_up_q4_.memory_bytes() +
+                   mtp_down_q4_.memory_bytes() + mtp_up_q4_.memory_bytes();
+        }
+        return (chunk_down.size() + chunk_up.size() +
+                converter_down.size() + converter_up.size() +
+                mtp_down.size() + mtp_up.size()) * sizeof(float);
     }
 
     int chunk = 0;
@@ -261,6 +334,10 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    bool use_tmac_q4_ = false;
+    photon_lowbit::TMacQ4Matrix chunk_down_q4_, chunk_up_q4_;
+    photon_lowbit::TMacQ4Matrix converter_down_q4_, converter_up_q4_;
+    photon_lowbit::TMacQ4Matrix mtp_down_q4_, mtp_up_q4_;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep

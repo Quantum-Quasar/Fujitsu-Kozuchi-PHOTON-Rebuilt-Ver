@@ -1,16 +1,34 @@
 """Fit only the PHOTON sidecar on labelled text with a frozen GGUF backbone."""
 import hashlib
+import math
 import numpy as np
-import torch
-from torch import nn
-from torch.nn import functional as F
-from transformers import AutoModelForCausalLM
-from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+try:
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+    from transformers import AutoModelForCausalLM
+    _HAS_TORCH = True
+except ImportError:
+    torch = None
+    nn = None
+    F = None
+    AutoModelForCausalLM = None
+    _HAS_TORCH = False
+try:
+    from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+except ImportError:
+    class TorchBackendUnavailable(RuntimeError):
+        pass
+    examples = tokenize = write_sidecar = None
+
+_ModuleBase = nn.Module if _HAS_TORCH else object
 
 
-class Hierarchy(nn.Module):
+class Hierarchy(_ModuleBase):
     def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None,
                  salience_heads=1,nonlinear_mlp=False):
+        if not _HAS_TORCH:
+            raise TorchBackendUnavailable("torch is required to instantiate Hierarchy")
         super().__init__()
         if not (1<=salience_heads<=8 and width%salience_heads==0):
             raise ValueError("invalid salience_heads")
@@ -430,3 +448,150 @@ def train(args,source,source_sha,path):
         with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)
     return audit
+
+
+# ============================================================================
+# FlatQuant Kronecker-Factored Affine Outlier Smoothing
+# Reference: Sun et al., "FlatQuant: Flatness Matters for LLM Quantization",
+# ICML 2025 (arXiv:2410.09426).
+# Pure NumPy implementation with optional PyTorch tensor interoperability.
+# ============================================================================
+
+def _factor_kronecker_dim(dim):
+    """Factor dim = d_l * d_r with d_l <= d_r as close to sqrt(dim) as possible."""
+    if dim <= 0:
+        raise ValueError(f"FlatQuant dimension must be positive, got {dim}")
+    root = int(math.isqrt(dim))
+    for d_l in range(root, 0, -1):
+        if dim % d_l == 0:
+            return d_l, dim // d_l
+    return 1, dim
+
+
+def _orthogonal_mixer(d):
+    """Build an exact d x d orthogonal mixing matrix (Hadamard for powers of 2, DCT-II otherwise)."""
+    if d <= 0:
+        raise ValueError(f"invalid mixer dimension {d}")
+    if (d & (d - 1)) == 0:
+        h = np.array([[1.0]], dtype=np.float64)
+        while h.shape[0] < d:
+            h = np.block([[h, h], [h, -h]])
+        return h / math.sqrt(float(d))
+    n = np.arange(d, dtype=np.float64)[None, :]
+    k = np.arange(d, dtype=np.float64)[:, None]
+    c = np.cos(math.pi * (n + 0.5) * k / float(d))
+    c[0, :] *= math.sqrt(1.0 / float(d))
+    if d > 1:
+        c[1:, :] *= math.sqrt(2.0 / float(d))
+    return c
+
+
+def fit_flatquant_kronecker(activations, weights=None, d_l=None, d_r=None,
+                            alpha=0.5, max_cond=32.0):
+    """Fit exact Kronecker-factored smoothing matrices (P_L, P_R) and their inverses.
+
+    Constructs P_L = diag(1 / s_L) @ Q_L and P_R = diag(1 / s_R) @ Q_R where
+    Q_L, Q_R are orthogonal Hadamard/DCT mixers and (s_L, s_R) is the optimal
+    rank-1 log-space Kronecker diagonal smoothing factor balancing activation
+    (and optional row-major weight) channel magnitudes.
+
+    Preserves exact matmul invariance: (X P)(P^{-1} W^T) = X W^T, where
+      X_tilde = apply_flatquant_kronecker(X, P_L, P_R, is_weight_row=False)
+      W_tilde = apply_flatquant_kronecker(W, P_L_inv, P_R_inv, is_weight_row=True)
+    """
+    is_torch = _HAS_TORCH and isinstance(activations, torch.Tensor)
+    orig_dtype = activations.dtype if is_torch else np.asarray(activations).dtype
+    orig_device = activations.device if is_torch else None
+
+    x_np = activations.detach().cpu().numpy().astype(np.float64, copy=False) if is_torch else np.asarray(activations, dtype=np.float64)
+    if x_np.ndim < 1:
+        raise ValueError("activations must have at least 1 dimension")
+    dim = x_np.shape[-1]
+    x_2d = x_np.reshape(-1, dim)
+
+    if d_l is None or d_r is None:
+        d_l, d_r = _factor_kronecker_dim(dim)
+    elif d_l * d_r != dim:
+        raise ValueError(f"d_l * d_r ({d_l} * {d_r}) must equal activation dim ({dim})")
+
+    act_scale = np.maximum(np.max(np.abs(x_2d), axis=0), 1e-6)
+    if weights is not None:
+        w_is_torch = _HAS_TORCH and isinstance(weights, torch.Tensor)
+        w_np = weights.detach().cpu().numpy().astype(np.float64, copy=False) if w_is_torch else np.asarray(weights, dtype=np.float64)
+        if w_np.shape[-1] != dim:
+            raise ValueError(f"weights last dim ({w_np.shape[-1]}) must match activation dim ({dim})")
+        w_2d = w_np.reshape(-1, dim)
+        w_scale = np.maximum(np.max(np.abs(w_2d), axis=0), 1e-6)
+        target = np.power(act_scale, alpha) / np.power(w_scale, 1.0 - alpha)
+    else:
+        target = act_scale
+
+    log_t = np.log(np.maximum(target, 1e-12)).reshape(d_l, d_r)
+    mean_log = float(np.mean(log_t))
+    log_sl = np.mean(log_t, axis=1) - 0.5 * mean_log
+    log_sr = np.mean(log_t, axis=0) - 0.5 * mean_log
+
+    # Bound per-factor condition number for numerical stability in FP32.
+    half_span = 0.5 * math.log(max(float(max_cond), 1.0))
+    log_sl = np.clip(log_sl - np.mean(log_sl), -half_span, half_span)
+    log_sr = np.clip(log_sr - np.mean(log_sr), -half_span, half_span)
+    s_l = np.exp(log_sl)
+    s_r = np.exp(log_sr)
+
+    q_l = _orthogonal_mixer(d_l)
+    q_r = _orthogonal_mixer(d_r)
+
+    p_l = (1.0 / s_l)[:, None] * q_l
+    p_r = (1.0 / s_r)[:, None] * q_r
+    p_l_inv = q_l.T * s_l[None, :]
+    p_r_inv = q_r.T * s_r[None, :]
+
+    if is_torch:
+        out_dtype = orig_dtype if orig_dtype in (torch.float32, torch.float64) else torch.float32
+        return {
+            "P_L": torch.from_numpy(p_l).to(device=orig_device, dtype=out_dtype),
+            "P_R": torch.from_numpy(p_r).to(device=orig_device, dtype=out_dtype),
+            "P_L_inv": torch.from_numpy(p_l_inv).to(device=orig_device, dtype=out_dtype),
+            "P_R_inv": torch.from_numpy(p_r_inv).to(device=orig_device, dtype=out_dtype),
+            "d_l": d_l,
+            "d_r": d_r,
+        }
+    out_np_dtype = np.float64 if orig_dtype == np.float64 else np.float32
+    return {
+        "P_L": p_l.astype(out_np_dtype),
+        "P_R": p_r.astype(out_np_dtype),
+        "P_L_inv": p_l_inv.astype(out_np_dtype),
+        "P_R_inv": p_r_inv.astype(out_np_dtype),
+        "d_l": d_l,
+        "d_r": d_r,
+    }
+
+
+def apply_flatquant_kronecker(tensor, p_l, p_r, is_weight_row=False):
+    """Apply Kronecker transform (P_L \otimes P_R) to activations or row-major weights.
+
+    - For activations (is_weight_row=False): mat(out) = P_L^T @ mat(x) @ P_R
+    - For weight rows (is_weight_row=True):  mat(out) = P_L_inv @ mat(w) @ P_R_inv^T
+    """
+    is_torch = _HAS_TORCH and isinstance(tensor, torch.Tensor)
+    if is_torch:
+        d_l, d_r = int(p_l.shape[0]), int(p_r.shape[0])
+        lead = tensor.shape[:-1]
+        mat = tensor.reshape(*lead, d_l, d_r)
+        if not is_weight_row:
+            out = torch.einsum("...ab,ai,bj->...ij", mat, p_l, p_r)
+        else:
+            out = torch.einsum("...ab,ia,jb->...ij", mat, p_l, p_r)
+        return out.reshape(*lead, d_l * d_r)
+
+    arr = np.asarray(tensor)
+    p_l_arr = np.asarray(p_l)
+    p_r_arr = np.asarray(p_r)
+    d_l, d_r = int(p_l_arr.shape[0]), int(p_r_arr.shape[0])
+    lead = arr.shape[:-1]
+    mat = arr.reshape(*lead, d_l, d_r)
+    if not is_weight_row:
+        out = np.einsum("...ab,ai,bj->...ij", mat, p_l_arr, p_r_arr)
+    else:
+        out = np.einsum("...ab,ia,jb->...ij", mat, p_l_arr, p_r_arr)
+    return out.reshape(*lead, d_l * d_r)
