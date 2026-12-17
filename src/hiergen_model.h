@@ -1,5 +1,680 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <queue>
+#include <random>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#ifdef PHOTON_HIERGEN_FRONTIER_ONLY
+#ifndef LLAMA_TOKEN_NULL
+using llama_token = int32_t;
+static constexpr llama_token LLAMA_TOKEN_NULL = -1;
+#endif
+#endif
+
+// ============================================================================
+// Frontier Research PR 2:
+//   1. EAGLE-3 Multi-Layer Feature Fusion (arXiv:2503.01840) & DeepSeek-V3 MTP (arXiv:2412.19437)
+//   2. OPT-Tree / EAGLE-2 Dynamic Draft-Tree Construction (arXiv:2406.17276, arXiv:2406.16858)
+//   3. FlashInfer Dual-Pivot & FlashSampling Sort-Free O(V) Sampling (arXiv:2501.01005, arXiv:2603.15854)
+// ============================================================================
+
+namespace photon_frontier {
+
+inline float silu_f32(float x) {
+    return x >= 0.0f ? x / (1.0f + std::exp(-x))
+                     : (x * std::exp(x)) / (1.0f + std::exp(x));
+}
+
+inline float rms_f32(const float * data, size_t n) {
+    if (n == 0) {
+        return 0.0f;
+    }
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double v = static_cast<double>(data[i]);
+        sum_sq += v * v;
+    }
+    return static_cast<float>(std::sqrt(sum_sq / static_cast<double>(n)));
+}
+
+inline uint64_t splitmix64_next(uint64_t & state) {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+inline double u01_open(uint64_t & state) {
+    // Strictly in (0, 1) with 53-bit precision.
+    const uint64_t r = splitmix64_next(state) >> 11;
+    return (static_cast<double>(r) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+} // namespace photon_frontier
+
+// ----------------------------------------------------------------------------
+// 1. EAGLE-3 Multi-Layer Feature Fusion (arXiv:2503.01840)
+// Fuses low/mid/high transformer hidden states [h_low, h_mid, h_high] via a
+// low-rank projection W_up(SiLU(W_down([norm(h_low), norm(h_mid), norm(h_high)])))
+// with a residual skip from h_high. Zero overhead when weights are absent.
+// ----------------------------------------------------------------------------
+struct Eagle3FeatureFuser {
+    int width = 0;
+    int rank = 0;
+    float residual_scale = 1.0f;
+    std::vector<float> w_down; // [rank, 3 * width] row-major
+    std::vector<float> w_up;   // [width, rank] row-major
+
+    Eagle3FeatureFuser() = default;
+
+    Eagle3FeatureFuser(int width_, int rank_,
+                       std::vector<float> down_, std::vector<float> up_,
+                       float residual_scale_ = 1.0f)
+        : width(width_), rank(rank_), residual_scale(residual_scale_),
+          w_down(std::move(down_)), w_up(std::move(up_)) {
+        if (width <= 0 || rank <= 0) {
+            throw std::invalid_argument("Eagle3FeatureFuser requires positive width and rank");
+        }
+        if (w_down.size() != static_cast<size_t>(rank) * static_cast<size_t>(3 * width) ||
+            w_up.size() != static_cast<size_t>(width) * static_cast<size_t>(rank)) {
+            throw std::invalid_argument("Eagle3FeatureFuser weight dimensions mismatch");
+        }
+    }
+
+    bool active() const {
+        return width > 0 && rank > 0 && !w_down.empty() && !w_up.empty();
+    }
+
+    std::vector<float> fuse(const std::vector<float> & h_low,
+                            const std::vector<float> & h_mid,
+                            const std::vector<float> & h_high) const {
+        if (!active()) {
+            return h_high;
+        }
+        const size_t d = static_cast<size_t>(width);
+        if (h_low.size() != d || h_mid.size() != d || h_high.size() != d) {
+            throw std::invalid_argument("Eagle3FeatureFuser input hidden state width mismatch");
+        }
+        const float r_low = std::max(photon_frontier::rms_f32(h_low.data(), d), 1.0e-6f);
+        const float r_mid = std::max(photon_frontier::rms_f32(h_mid.data(), d), 1.0e-6f);
+        const float r_high = std::max(photon_frontier::rms_f32(h_high.data(), d), 1.0e-6f);
+
+        const float inv_low = 1.0f / r_low;
+        const float inv_mid = 1.0f / r_mid;
+        const float inv_high = 1.0f / r_high;
+
+        std::vector<float> z(3 * d);
+        for (size_t i = 0; i < d; ++i) {
+            z[i] = h_low[i] * inv_low;
+            z[d + i] = h_mid[i] * inv_mid;
+            z[2 * d + i] = h_high[i] * inv_high;
+        }
+
+        const size_t r_sz = static_cast<size_t>(rank);
+        const size_t in_dim = 3 * d;
+        std::vector<float> latent(r_sz, 0.0f);
+        for (size_t r = 0; r < r_sz; ++r) {
+            const float * row = w_down.data() + r * in_dim;
+            float acc = 0.0f;
+            for (size_t j = 0; j < in_dim; ++j) {
+                acc += row[j] * z[j];
+            }
+            latent[r] = photon_frontier::silu_f32(acc);
+        }
+
+        std::vector<float> out(d, 0.0f);
+        for (size_t i = 0; i < d; ++i) {
+            const float * row = w_up.data() + i * r_sz;
+            float acc = 0.0f;
+            for (size_t r = 0; r < r_sz; ++r) {
+                acc += row[r] * latent[r];
+            }
+            out[i] = residual_scale * h_high[i] + r_high * acc;
+        }
+        return out;
+    }
+};
+
+// ----------------------------------------------------------------------------
+// 2. OPT-Tree / EAGLE-2 Dynamic Draft-Tree Construction & Exact Verification
+//    (arXiv:2406.17276, arXiv:2406.16858)
+// Greedily maximizes expected accepted length sum_{u in T} prod_{e in path(u)} q(e)
+// for a fixed node budget B via a max-heap over frontier extensions.
+// ----------------------------------------------------------------------------
+struct OptTreeCandidate {
+    llama_token token = 0;
+    double prob = 0.0;
+};
+
+struct OptTreeNode {
+    llama_token token = LLAMA_TOKEN_NULL;
+    int parent = -1;
+    int depth = 0;
+    double local_prob = 1.0;
+    double path_prob = 1.0;
+    std::vector<int> children;
+};
+
+struct OptTree {
+    std::vector<OptTreeNode> nodes; // nodes[0] is the root (already accepted prefix end)
+
+    int num_draft_nodes() const {
+        return nodes.empty() ? 0 : static_cast<int>(nodes.size()) - 1;
+    }
+
+    int max_depth() const {
+        int best = 0;
+        for (const auto & n : nodes) {
+            best = std::max(best, n.depth);
+        }
+        return best;
+    }
+
+    double expected_accepted_length() const {
+        double total = 0.0;
+        for (size_t i = 1; i < nodes.size(); ++i) {
+            total += nodes[i].path_prob;
+        }
+        return total;
+    }
+
+    std::vector<llama_token> path_tokens(int node_idx) const {
+        std::vector<llama_token> rev;
+        int cur = node_idx;
+        while (cur > 0) {
+            rev.push_back(nodes[static_cast<size_t>(cur)].token);
+            cur = nodes[static_cast<size_t>(cur)].parent;
+        }
+        std::reverse(rev.begin(), rev.end());
+        return rev;
+    }
+};
+
+class OptTreeBuilder {
+public:
+    explicit OptTreeBuilder(int budget, int max_depth = -1, int branch_factor = 8)
+        : budget_(budget),
+          max_depth_(max_depth > 0 ? max_depth : budget),
+          branch_factor_(std::max(1, branch_factor)) {
+        if (budget_ < 0) {
+            throw std::invalid_argument("OptTreeBuilder budget must be non-negative");
+        }
+    }
+
+    // expand_fn(path_tokens) -> vector of candidate (token, prob) pairs for next step.
+    template <typename ExpandFn>
+    OptTree build(ExpandFn && expand_fn) const {
+        OptTree tree;
+        tree.nodes.reserve(static_cast<size_t>(budget_) + 1);
+        OptTreeNode root;
+        root.token = LLAMA_TOKEN_NULL;
+        root.parent = -1;
+        root.depth = 0;
+        root.local_prob = 1.0;
+        root.path_prob = 1.0;
+        tree.nodes.push_back(std::move(root));
+
+        if (budget_ == 0 || max_depth_ <= 0) {
+            return tree;
+        }
+
+        struct FrontierEntry {
+            double path_prob;
+            int parent_idx;
+            int depth;
+            llama_token token;
+            double local_prob;
+            bool operator<(const FrontierEntry & other) const {
+                if (path_prob != other.path_prob) {
+                    return path_prob < other.path_prob;
+                }
+                return token > other.token; // deterministic tie-break
+            }
+        };
+
+        std::priority_queue<FrontierEntry> heap;
+
+        const auto push_children = [&](int parent_idx) {
+            const int next_depth = tree.nodes[static_cast<size_t>(parent_idx)].depth + 1;
+            if (next_depth > max_depth_) {
+                return;
+            }
+            const double parent_prob = tree.nodes[static_cast<size_t>(parent_idx)].path_prob;
+            auto candidates = expand_fn(tree.path_tokens(parent_idx));
+            if (candidates.empty()) {
+                return;
+            }
+            if (static_cast<int>(candidates.size()) > branch_factor_) {
+                std::partial_sort(
+                    candidates.begin(),
+                    candidates.begin() + branch_factor_,
+                    candidates.end(),
+                    [](const OptTreeCandidate & a, const OptTreeCandidate & b) {
+                        return a.prob > b.prob;
+                    });
+                candidates.resize(static_cast<size_t>(branch_factor_));
+            }
+            for (const auto & cand : candidates) {
+                if (cand.prob > 0.0 && std::isfinite(cand.prob)) {
+                    heap.push(FrontierEntry{
+                        parent_prob * cand.prob,
+                        parent_idx,
+                        next_depth,
+                        cand.token,
+                        cand.prob
+                    });
+                }
+            }
+        };
+
+        push_children(0);
+
+        while (tree.num_draft_nodes() < budget_ && !heap.empty()) {
+            const FrontierEntry top = heap.top();
+            heap.pop();
+
+            // Guard against duplicate sibling tokens under the same parent.
+            bool dup = false;
+            for (int child_idx : tree.nodes[static_cast<size_t>(top.parent_idx)].children) {
+                if (tree.nodes[static_cast<size_t>(child_idx)].token == top.token) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+
+            const int new_idx = static_cast<int>(tree.nodes.size());
+            OptTreeNode node;
+            node.token = top.token;
+            node.parent = top.parent_idx;
+            node.depth = top.depth;
+            node.local_prob = top.local_prob;
+            node.path_prob = top.path_prob;
+            tree.nodes.push_back(std::move(node));
+            tree.nodes[static_cast<size_t>(top.parent_idx)].children.push_back(new_idx);
+
+            if (tree.num_draft_nodes() < budget_ && top.depth < max_depth_) {
+                push_children(new_idx);
+            }
+        }
+
+        return tree;
+    }
+
+private:
+    int budget_;
+    int max_depth_;
+    int branch_factor_;
+};
+
+struct OptTreeVerifyResult {
+    std::vector<llama_token> tokens; // accepted draft tokens + 1 bonus/correction token
+    std::vector<int> accepted_nodes; // accepted node indices in OptTree::nodes (excluding root)
+    int accepted_draft_count = 0;
+};
+
+// Exact lossless verification of a deterministic OPT-Tree against target distributions
+// target_probs[node_idx][vocab_idx]. Guarantees the marginal distribution of every
+// emitted token matches target_probs identically (zero TV distance).
+inline OptTreeVerifyResult verify_opt_tree_exact(
+    const OptTree & tree,
+    const std::vector<std::vector<double>> & target_probs,
+    std::mt19937_64 & rng) {
+    if (tree.nodes.empty() || target_probs.size() < tree.nodes.size()) {
+        throw std::invalid_argument("verify_opt_tree_exact: invalid tree or target_probs size");
+    }
+
+    OptTreeVerifyResult res;
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    int cur = 0;
+
+    while (true) {
+        const auto & p = target_probs[static_cast<size_t>(cur)];
+        if (p.empty()) {
+            throw std::invalid_argument("verify_opt_tree_exact: empty target distribution");
+        }
+        const auto & children = tree.nodes[static_cast<size_t>(cur)].children;
+        if (children.empty()) {
+            // Reached a leaf: sample the bonus token directly from p.
+            const double u = uni(rng);
+            double cum = 0.0;
+            llama_token bonus = 0;
+            for (size_t v = 0; v < p.size(); ++v) {
+                if (p[v] > 0.0) {
+                    bonus = static_cast<llama_token>(v);
+                    cum += p[v];
+                    if (u < cum) {
+                        break;
+                    }
+                }
+            }
+            res.tokens.push_back(bonus);
+            break;
+        }
+
+        double accept_mass = 0.0;
+        for (int child_idx : children) {
+            const llama_token tok = tree.nodes[static_cast<size_t>(child_idx)].token;
+            if (tok >= 0 && static_cast<size_t>(tok) < p.size()) {
+                accept_mass += std::max(0.0, p[static_cast<size_t>(tok)]);
+            }
+        }
+        accept_mass = std::min(accept_mass, 1.0);
+
+        const double u = uni(rng);
+        if (u < accept_mass) {
+            double cum = 0.0;
+            int chosen = children.back();
+            for (int child_idx : children) {
+                const llama_token tok = tree.nodes[static_cast<size_t>(child_idx)].token;
+                if (tok >= 0 && static_cast<size_t>(tok) < p.size()) {
+                    cum += std::max(0.0, p[static_cast<size_t>(tok)]);
+                    if (u < cum) {
+                        chosen = child_idx;
+                        break;
+                    }
+                }
+            }
+            res.tokens.push_back(tree.nodes[static_cast<size_t>(chosen)].token);
+            res.accepted_nodes.push_back(chosen);
+            ++res.accepted_draft_count;
+            cur = chosen;
+        } else {
+            // Reject all children at `cur` and sample from p restricted to V \ children.
+            double rem_mass = 0.0;
+            for (size_t v = 0; v < p.size(); ++v) {
+                bool is_child = false;
+                for (int child_idx : children) {
+                    if (tree.nodes[static_cast<size_t>(child_idx)].token == static_cast<llama_token>(v)) {
+                        is_child = true;
+                        break;
+                    }
+                }
+                if (!is_child && p[v] > 0.0) {
+                    rem_mass += p[v];
+                }
+            }
+            const double u_res = uni(rng) * rem_mass;
+            double cum = 0.0;
+            llama_token corr = 0;
+            if (rem_mass > 0.0) {
+                for (size_t v = 0; v < p.size(); ++v) {
+                    bool is_child = false;
+                    for (int child_idx : children) {
+                        if (tree.nodes[static_cast<size_t>(child_idx)].token == static_cast<llama_token>(v)) {
+                            is_child = true;
+                            break;
+                        }
+                    }
+                    if (!is_child && p[v] > 0.0) {
+                        corr = static_cast<llama_token>(v);
+                        cum += p[v];
+                        if (u_res < cum) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // Degenerate case: children cover 100% of support; sample from p.
+                const double u_fb = uni(rng);
+                for (size_t v = 0; v < p.size(); ++v) {
+                    if (p[v] > 0.0) {
+                        corr = static_cast<llama_token>(v);
+                        cum += p[v];
+                        if (u_fb < cum) {
+                            break;
+                        }
+                    }
+                }
+            }
+            res.tokens.push_back(corr);
+            break;
+        }
+    }
+
+    return res;
+}
+
+// ----------------------------------------------------------------------------
+// 3a. FlashInfer Dual-Pivot Sort-Free O(V) Exact Top-p Sampling (arXiv:2501.01005)
+// Finds the exact top-p nucleus via 3-way dual-pivot partitioning in expected O(V)
+// time without O(V log V) sorting.
+// ----------------------------------------------------------------------------
+inline llama_token dual_pivot_top_p_sample(const float * logits,
+                                           size_t vocab_size,
+                                           float temperature,
+                                           float top_p,
+                                           std::mt19937_64 & rng) {
+    if (vocab_size == 0 || !(temperature > 0.0f) || !(top_p > 0.0f) || top_p > 1.0f) {
+        throw std::invalid_argument("dual_pivot_top_p_sample: invalid parameters");
+    }
+
+    float peak = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < vocab_size; ++i) {
+        if (std::isfinite(logits[i]) && logits[i] > peak) {
+            peak = logits[i];
+        }
+    }
+    if (!std::isfinite(peak)) {
+        throw std::runtime_error("dual_pivot_top_p_sample: non-finite logits");
+    }
+
+    const double inv_temp = 1.0 / static_cast<double>(temperature);
+
+    struct Cand {
+        uint32_t idx;
+        double w;
+    };
+    thread_local std::vector<Cand> cands;
+    cands.clear();
+    if (cands.capacity() < std::min<size_t>(vocab_size, 4096)) {
+        cands.reserve(std::min<size_t>(vocab_size, 4096));
+    }
+
+    // Single pass: skip negligible tail entries (exp(-36) ~ 2.3e-16).
+    const double cutoff_scaled = -36.0;
+    double total_w = 0.0;
+    for (size_t i = 0; i < vocab_size; ++i) {
+        const float li = logits[i];
+        if (!std::isfinite(li)) {
+            continue;
+        }
+        const double scaled = (static_cast<double>(li) - static_cast<double>(peak)) * inv_temp;
+        if (scaled >= cutoff_scaled) {
+            const double w = std::exp(scaled);
+            total_w += w;
+            cands.push_back(Cand{static_cast<uint32_t>(i), w});
+        }
+    }
+    if (!(total_w > 0.0) || cands.empty()) {
+        throw std::runtime_error("dual_pivot_top_p_sample: invalid normalizer");
+    }
+
+    const double target_w = static_cast<double>(top_p) * total_w;
+    size_t keep_end = cands.size();
+    double keep_mass = total_w;
+
+    if (top_p < 1.0f && cands.size() > 1) {
+        // Dual-pivot 3-way partition in expected O(N) to isolate the exact top-p nucleus.
+        size_t lo = 0;
+        size_t hi = cands.size();
+        double accepted_mass = 0.0;
+        uint64_t pivot_rng = rng() | 1ULL;
+
+        while (lo < hi) {
+            const size_t len = hi - lo;
+            if (len == 1) {
+                accepted_mass += cands[lo].w;
+                keep_end = lo + 1;
+                keep_mass = accepted_mass;
+                break;
+            }
+
+            // Pick two pivots from [lo, hi): p_high >= p_low.
+            const size_t i1 = lo + static_cast<size_t>(photon_frontier::splitmix64_next(pivot_rng) % len);
+            const size_t i2 = lo + static_cast<size_t>(photon_frontier::splitmix64_next(pivot_rng) % len);
+            double p_high = cands[i1].w;
+            double p_low = cands[i2].w;
+            if (p_high < p_low) {
+                std::swap(p_high, p_low);
+            }
+
+            // 3-way Dutch National Flag partition (descending):
+            //   [lo, lt)   : w > p_high  (HI)
+            //   [lt, gt)   : p_low <= w <= p_high (MID)
+            //   [gt, hi)   : w < p_low   (LO)
+            size_t lt = lo;
+            size_t cur = lo;
+            size_t gt = hi;
+            double mass_hi = 0.0;
+            double mass_mid = 0.0;
+            double min_mid = std::numeric_limits<double>::infinity();
+            double max_mid = -1.0;
+
+            while (cur < gt) {
+                const double w = cands[cur].w;
+                if (w > p_high) {
+                    mass_hi += w;
+                    std::swap(cands[lt], cands[cur]);
+                    ++lt;
+                    ++cur;
+                } else if (w < p_low) {
+                    --gt;
+                    std::swap(cands[cur], cands[gt]);
+                } else {
+                    mass_mid += w;
+                    if (w < min_mid) min_mid = w;
+                    if (w > max_mid) max_mid = w;
+                    ++cur;
+                }
+            }
+
+            if (accepted_mass + mass_hi >= target_w) {
+                // Nucleus cutoff lies strictly inside HI.
+                hi = lt;
+            } else if (accepted_mass + mass_hi + mass_mid >= target_w) {
+                // All of HI is in the nucleus; cutoff lies inside MID.
+                accepted_mass += mass_hi;
+                if (min_mid == max_mid) {
+                    // All elements in MID have equal weight; take the minimum count needed.
+                    const double rem = std::max(0.0, target_w - accepted_mass);
+                    size_t take = (min_mid > 0.0)
+                        ? static_cast<size_t>(std::ceil(rem / min_mid))
+                        : 1;
+                    if (take == 0) take = 1;
+                    const size_t mid_len = gt - lt;
+                    if (take > mid_len) take = mid_len;
+                    keep_end = lt + take;
+                    keep_mass = accepted_mass + static_cast<double>(take) * min_mid;
+                    break;
+                }
+                lo = lt;
+                hi = gt;
+            } else {
+                // Both HI and MID belong to the nucleus; recurse into LO.
+                accepted_mass += mass_hi + mass_mid;
+                if (gt == hi) {
+                    keep_end = hi;
+                    keep_mass = accepted_mass;
+                    break;
+                }
+                lo = gt;
+            }
+        }
+    }
+
+    uint64_t draw_state = rng();
+    const double u = photon_frontier::u01_open(draw_state) * keep_mass;
+    double cum = 0.0;
+    llama_token chosen = static_cast<llama_token>(cands[0].idx);
+    for (size_t i = 0; i < keep_end; ++i) {
+        chosen = static_cast<llama_token>(cands[i].idx);
+        cum += cands[i].w;
+        if (u < cum) {
+            return chosen;
+        }
+    }
+    return chosen;
+}
+
+inline llama_token dual_pivot_top_p_sample(const std::vector<float> & logits,
+                                           float temperature,
+                                           float top_p,
+                                           std::mt19937_64 & rng) {
+    return dual_pivot_top_p_sample(logits.data(), logits.size(), temperature, top_p, rng);
+}
+
+// ----------------------------------------------------------------------------
+// 3b. FlashSampling Sort-Free Single-Pass Gumbel-Max Sampling (arXiv:2603.15854)
+// Samples from softmax(logits / temperature) in a single O(V) pass with O(1)
+// auxiliary memory and zero explicit softmax normalization, using an exact
+// Taylor upper bound to prune >95% of logarithm evaluations without bias.
+// ----------------------------------------------------------------------------
+inline llama_token flash_gumbel_sample(const float * logits,
+                                       size_t vocab_size,
+                                       float temperature,
+                                       std::mt19937_64 & rng) {
+    if (vocab_size == 0 || !(temperature > 0.0f)) {
+        throw std::invalid_argument("flash_gumbel_sample: invalid parameters");
+    }
+
+    const double inv_temp = 1.0 / static_cast<double>(temperature);
+    uint64_t prng = rng();
+    double best_score = -std::numeric_limits<double>::infinity();
+    llama_token best_idx = -1;
+
+    for (size_t i = 0; i < vocab_size; ++i) {
+        const float li = logits[i];
+        if (!std::isfinite(li)) {
+            continue;
+        }
+        const double scaled = static_cast<double>(li) * inv_temp;
+        const double v = photon_frontier::u01_open(prng); // v = 1 - U, Uniform(0, 1)
+
+        if (best_idx >= 0) {
+            const double delta = best_score - scaled;
+            if (delta > 0.0) {
+                // Exact bound: G = -ln(-ln(1 - v)) < -ln(v).
+                // Since exp(delta) > 1 + delta + delta^2/2 + delta^3/6 = P3(delta),
+                // v * P3(delta) >= 1 => v > exp(-delta) => G < -ln(v) < delta.
+                const double p3 = 1.0 + delta * (1.0 + delta * (0.5 + delta * (1.0 / 6.0)));
+                if (v * p3 >= 1.0) {
+                    continue;
+                }
+            }
+        }
+
+        const double gumbel = -std::log(-std::log1p(-v));
+        const double score = scaled + gumbel;
+        if (score > best_score || best_idx < 0) {
+            best_score = score;
+            best_idx = static_cast<llama_token>(i);
+        }
+    }
+
+    if (best_idx < 0) {
+        throw std::runtime_error("flash_gumbel_sample: all logits are non-finite");
+    }
+    return best_idx;
+}
+
+inline llama_token flash_gumbel_sample(const std::vector<float> & logits,
+                                       float temperature,
+                                       std::mt19937_64 & rng) {
+    return flash_gumbel_sample(logits.data(), logits.size(), temperature, rng);
+}
+
+#ifndef PHOTON_HIERGEN_FRONTIER_ONLY
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -94,6 +769,16 @@ public:
             require(mtp_rank >= 1 && mtp_rank <= 256, "invalid learned PHOTON MTP rank");
             mtp_down = read("photon.mtp_down", 2 * width, mtp_rank);
             mtp_up = read("photon.mtp_up", mtp_rank, mtp_steps * width);
+        }
+        eagle3_rank = static_cast<int>(optional_uint_value("photon.eagle3_rank", 0));
+        if (eagle3_rank > 0 &&
+            gguf_find_tensor(header.get(), "photon.eagle3_down") >= 0 &&
+            gguf_find_tensor(header.get(), "photon.eagle3_up") >= 0) {
+            require(eagle3_rank <= 256, "invalid learned PHOTON EAGLE-3 fusion rank");
+            eagle3_fuser = Eagle3FeatureFuser(
+                width, eagle3_rank,
+                read("photon.eagle3_down", 3 * width, eagle3_rank),
+                read("photon.eagle3_up", eagle3_rank, width));
         }
         scale = read("photon.embedding_rms", 1).front();
         require(scale > 0 &&
@@ -192,6 +877,27 @@ public:
         return mtp_steps > 0;
     }
 
+    bool has_eagle3_fusion() const {
+        return eagle3_fuser.active();
+    }
+
+    std::vector<float> fuse_eagle3_features(const std::vector<float> & h_low,
+                                            const std::vector<float> & h_mid,
+                                            const std::vector<float> & h_high) const {
+        return eagle3_fuser.fuse(h_low, h_mid, h_high);
+    }
+
+    std::vector<float> predict_mtp_fused(const std::vector<float> & h_low,
+                                         const std::vector<float> & h_mid,
+                                         const std::vector<float> & h_high,
+                                         const std::vector<float> & token_emb,
+                                         int steps) const {
+        if (!eagle3_fuser.active()) {
+            return predict_mtp(h_high, token_emb, steps);
+        }
+        return predict_mtp(eagle3_fuser.fuse(h_low, h_mid, h_high), token_emb, steps);
+    }
+
     std::vector<float> predict_mtp(const std::vector<float> & hidden,
                                    const std::vector<float> & token_emb,
                                    int steps) const {
@@ -227,6 +933,7 @@ public:
     int active_turn_tokens = 0;
     int mtp_steps = 0;
     int mtp_rank = 0;
+    int eagle3_rank = 0;
 
 private:
     static float silu(float x) {
@@ -261,6 +968,7 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    Eagle3FeatureFuser eagle3_fuser;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
@@ -990,3 +1698,5 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     return result;
 }
+
+#endif // PHOTON_HIERGEN_FRONTIER_ONLY

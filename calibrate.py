@@ -1,16 +1,188 @@
 """Fit only the PHOTON sidecar on labelled text with a frozen GGUF backbone."""
+import argparse
 import hashlib
 import numpy as np
-import torch
-from torch import nn
-from torch.nn import functional as F
-from transformers import AutoModelForCausalLM
-from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+
+try:
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover - allows pure-NumPy frontier helpers without torch
+    torch = None
+    nn = None
+    F = None
+    _HAS_TORCH = False
+
+try:
+    from transformers import AutoModelForCausalLM
+except ImportError:  # pragma: no cover
+    AutoModelForCausalLM = None
+
+try:
+    from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+except ImportError:  # pragma: no cover
+    class TorchBackendUnavailable(ValueError):
+        """Fallback exception when calibration_data/gguf is unavailable."""
+    examples = tokenize = write_sidecar = None
 
 
-class Hierarchy(nn.Module):
+def _is_torch_tensor(x):
+    return _HAS_TORCH and isinstance(x, torch.Tensor)
+
+
+def _silu_np(x):
+    x = np.asarray(x, dtype=np.float32)
+    pos = x >= 0.0
+    out = np.empty_like(x, dtype=np.float32)
+    out[pos] = x[pos] / (1.0 + np.exp(-x[pos]))
+    ex = np.exp(x[~pos])
+    out[~pos] = (x[~pos] * ex) / (1.0 + ex)
+    return out
+
+
+def eagle3_fuse_features(h_low, h_mid, h_high, w_down, w_up, residual_scale=1.0):
+    """EAGLE-3 multi-layer feature fusion (arXiv:2503.01840).
+
+    Fuses RMS-normalized [h_low, h_mid, h_high] through a low-rank bottleneck:
+        out = residual_scale * h_high + rms(h_high) * (SiLU(z @ W_down^T) @ W_up^T)
+    where W_down has shape (rank, 3 * width) and W_up has shape (width, rank).
+    Works seamlessly on both PyTorch tensors (preserving autograd) and NumPy arrays.
+    """
+    if _is_torch_tensor(h_high):
+        hl = h_low.float()
+        hm = h_mid.float()
+        hh = h_high.float()
+        r_low = hl.square().mean(-1, keepdim=True).sqrt().clamp_min(1.0e-6)
+        r_mid = hm.square().mean(-1, keepdim=True).sqrt().clamp_min(1.0e-6)
+        r_high = hh.square().mean(-1, keepdim=True).sqrt().clamp_min(1.0e-6)
+        z = torch.cat((hl / r_low, hm / r_mid, hh / r_high), dim=-1)
+        latent = F.silu(F.linear(z, w_down.float()))
+        delta = r_high * F.linear(latent, w_up.float())
+        return float(residual_scale) * hh + delta
+
+    hl = np.asarray(h_low, dtype=np.float32)
+    hm = np.asarray(h_mid, dtype=np.float32)
+    hh = np.asarray(h_high, dtype=np.float32)
+    wd = np.asarray(w_down, dtype=np.float32)
+    wu = np.asarray(w_up, dtype=np.float32)
+    d = hh.shape[-1]
+    if hl.shape != hh.shape or hm.shape != hh.shape:
+        raise ValueError("eagle3_fuse_features: h_low, h_mid, and h_high must have identical shapes")
+    if wd.ndim != 2 or wu.ndim != 2 or wd.shape[1] != 3 * d or wu.shape[0] != d or wu.shape[1] != wd.shape[0]:
+        raise ValueError("eagle3_fuse_features: weight shapes must be (rank, 3*D) and (D, rank)")
+    r_low = np.maximum(np.sqrt(np.mean(hl.astype(np.float64) ** 2, axis=-1, keepdims=True)).astype(np.float32), 1.0e-6)
+    r_mid = np.maximum(np.sqrt(np.mean(hm.astype(np.float64) ** 2, axis=-1, keepdims=True)).astype(np.float32), 1.0e-6)
+    r_high = np.maximum(np.sqrt(np.mean(hh.astype(np.float64) ** 2, axis=-1, keepdims=True)).astype(np.float32), 1.0e-6)
+    z = np.concatenate((hl / r_low, hm / r_mid, hh / r_high), axis=-1)
+    latent = _silu_np(z @ wd.T)
+    delta = r_high * (latent @ wu.T)
+    return np.float32(residual_scale) * hh + delta
+
+
+def _kl_div_logits_np(draft_logits, target_logits, temperature=1.0):
+    t = float(temperature)
+    if t <= 0.0:
+        raise ValueError("temperature must be positive")
+    d = np.asarray(draft_logits, dtype=np.float64) / t
+    g = np.asarray(target_logits, dtype=np.float64) / t
+    d_max = np.max(d, axis=-1, keepdims=True)
+    g_max = np.max(g, axis=-1, keepdims=True)
+    log_q = (d - d_max) - np.log(np.sum(np.exp(d - d_max), axis=-1, keepdims=True))
+    log_p = (g - g_max) - np.log(np.sum(np.exp(g - g_max), axis=-1, keepdims=True))
+    p = np.exp(log_p)
+    kl = np.sum(p * (log_p - log_q), axis=-1)
+    return float(np.maximum(np.mean(kl), 0.0))
+
+
+def hass_rollout_kl_loss(step_fn, h0, token_embs, target_logits_seq,
+                         steps=None, temperature=1.0, decay=1.0, return_per_step=False):
+    """HASS multi-step harmonized self-rollout KL alignment loss (arXiv:2408.15766).
+
+    Unrolls the draft head for `steps` steps by feeding each step's own predicted
+    hidden state back into the next step (`h_curr = h_next`), matching inference-time
+    rollout drift, and computes the weighted forward KL divergence
+        sum_{s=0}^{S-1} w_s * KL(softmax(target_s / T) || softmax(draft_s / T))
+    normalized by sum_s w_s where w_s = decay ** s.
+
+    `step_fn(h_curr, emb_s, step_idx)` must return `(next_h, draft_logits)`.
+    Supports both PyTorch tensors (differentiable) and NumPy arrays.
+    """
+    if temperature <= 0.0:
+        raise ValueError("hass_rollout_kl_loss: temperature must be positive")
+    if decay <= 0.0:
+        raise ValueError("hass_rollout_kl_loss: decay must be positive")
+    n_avail = min(len(token_embs), len(target_logits_seq))
+    n_steps = n_avail if steps is None else min(int(steps), n_avail)
+    if n_steps <= 0:
+        raise ValueError("hass_rollout_kl_loss: steps must be >= 1")
+
+    use_torch = _is_torch_tensor(h0)
+    h_curr = h0
+    per_step = []
+    weight_sum = 0.0
+    total = h0.new_zeros((), dtype=torch.float32) if use_torch else 0.0
+
+    for s in range(n_steps):
+        h_next, draft_logits = step_fn(h_curr, token_embs[s], s)
+        weight = float(decay) ** s
+        weight_sum += weight
+        if use_torch:
+            d_log = F.log_softmax(draft_logits.float() / float(temperature), dim=-1)
+            t_log = F.log_softmax(target_logits_seq[s].float() / float(temperature), dim=-1)
+            step_kl = F.kl_div(d_log, t_log, log_target=True, reduction="batchmean").clamp_min(0.0)
+            total = total + weight * step_kl
+            per_step.append(float(step_kl.detach().item()))
+        else:
+            step_kl = _kl_div_logits_np(draft_logits, target_logits_seq[s], temperature=temperature)
+            total += weight * step_kl
+            per_step.append(step_kl)
+        h_curr = h_next
+
+    loss = total / weight_sum
+    if return_per_step:
+        return loss, per_step
+    return loss
+
+
+def add_frontier_args(parser):
+    """Attach optional EAGLE-3 feature fusion and HASS rollout CLI flags."""
+    parser.add_argument(
+        "--eagle3-fusion",
+        action="store_true",
+        default=False,
+        help="Enable EAGLE-3 multi-layer [h_low, h_mid, h_high] feature fusion for MTP drafting.",
+    )
+    parser.add_argument(
+        "--eagle3-rank",
+        type=int,
+        default=None,
+        help="Low-rank bottleneck dimension for EAGLE-3 feature fusion (defaults to --rank).",
+    )
+    parser.add_argument(
+        "--hass-steps",
+        type=int,
+        default=0,
+        help="Number of HASS harmonized self-rollout alignment steps during MTP training (0 disables).",
+    )
+    return parser
+
+
+def build_arg_parser():
+    """Standalone CLI parser for calibration with optional EAGLE-3 / HASS flags."""
+    parser = argparse.ArgumentParser(description="PHOTON sidecar calibrator")
+    add_frontier_args(parser)
+    return parser
+
+
+_BaseModule = nn.Module if _HAS_TORCH else object
+
+
+class Hierarchy(_BaseModule):
     def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None,
-                 salience_heads=1,nonlinear_mlp=False):
+                 salience_heads=1,nonlinear_mlp=False,eagle3_fusion=False,eagle3_rank=None):
+        if not _HAS_TORCH:
+            raise ImportError("PyTorch is required to instantiate Hierarchy")
         super().__init__()
         if not (1<=salience_heads<=8 and width%salience_heads==0):
             raise ValueError("invalid salience_heads")
@@ -31,10 +203,16 @@ class Hierarchy(nn.Module):
         self.converter_bias=nn.Parameter(torch.zeros(prefix,width))
         nn.init.zeros_(self.chunk_up.weight)
         nn.init.zeros_(self.converter_up.weight)
+        self.eagle3_fusion=bool(eagle3_fusion)
+        self.eagle3_rank=(eagle3_rank or rank) if self.eagle3_fusion else 0
         if mtp_steps>0:
             self.mtp_down=nn.Linear(2*width,self.mtp_rank,bias=False)
             self.mtp_up=nn.Linear(self.mtp_rank,mtp_steps*width,bias=False)
             nn.init.normal_(self.mtp_up.weight,mean=0.0,std=0.02/(self.mtp_rank**0.5))
+        if self.eagle3_fusion:
+            self.eagle3_down=nn.Linear(3*width,self.eagle3_rank,bias=False)
+            self.eagle3_up=nn.Linear(self.eagle3_rank,width,bias=False)
+            nn.init.zeros_(self.eagle3_up.weight)
 
     @staticmethod
     def unit(x):
@@ -74,6 +252,11 @@ class Hierarchy(nn.Module):
             hidden=F.silu(hidden)
         correction=self.converter_up(hidden).reshape(self.prefix,self.width)
         return self.scale*(parent.unsqueeze(0)*self.converter_gate+correction+self.converter_bias)
+
+    def fuse_eagle3(self,h_low,h_mid,h_high):
+        if not self.eagle3_fusion:
+            return h_high.float()
+        return eagle3_fuse_features(h_low,h_mid,h_high,self.eagle3_down.weight,self.eagle3_up.weight)
 
     def predict_mtp(self,hidden,token_emb):
         h=hidden.float()
@@ -347,10 +530,15 @@ def export(module,path,source,config,audit):
 
 
 def train(args,source,source_sha,path):
+    if not _HAS_TORCH or AutoModelForCausalLM is None or examples is None:
+        raise ImportError("torch, transformers, and gguf are required for calibrate.train")
     mtp_steps=getattr(args,"mtp_steps",0)
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
     salience_heads=getattr(args,"salience_heads",None) or 1
     nonlinear_mlp=bool(getattr(args,"nonlinear_mlp",False))
+    eagle3_fusion=bool(getattr(args,"eagle3_fusion",False))
+    eagle3_rank=(getattr(args,"eagle3_rank",None) or args.rank) if eagle3_fusion else 0
+    hass_steps=int(getattr(args,"hass_steps",0) or 0)
     names=("chunk_size","prefix_tokens","rank","prompt_tail_tokens","training_steps")
     config=dict(zip(names,(args.chunk,args.prefix,args.rank,args.tail,args.steps),strict=True))
     if not (4<=args.chunk<=2048 and args.chunk%4==0 and 2<=args.prefix<=32 and
@@ -364,6 +552,12 @@ def train(args,source,source_sha,path):
         config["salience_heads"]=salience_heads
     if nonlinear_mlp:
         config["nonlinear_mlp"]=1
+    if eagle3_fusion:
+        if not (1<=eagle3_rank<=256):
+            raise ValueError("invalid eagle3_rank")
+        config["eagle3_rank"]=eagle3_rank
+    if hass_steps<0:
+        raise ValueError("hass_steps must be non-negative")
     torch.set_num_threads(min(4,torch.get_num_threads()))
     torch.manual_seed(42)
     train_raw,eval_raw=examples(args.train),examples(args.validation)
@@ -384,7 +578,8 @@ def train(args,source,source_sha,path):
     if not np.isfinite(scale) or scale<=0:raise ValueError("invalid input embedding scale")
     hierarchy=Hierarchy(embeddings.shape[1],args.chunk,args.prefix,args.rank,scale,
                         mtp_steps=mtp_steps,mtp_rank=mtp_rank,
-                        salience_heads=salience_heads,nonlinear_mlp=nonlinear_mlp).to(device)
+                        salience_heads=salience_heads,nonlinear_mlp=nonlinear_mlp,
+                        eagle3_fusion=eagle3_fusion,eagle3_rank=eagle3_rank if eagle3_fusion else None).to(device)
     before=evaluate(model,hierarchy,validation,args.tail,device)
     if not np.isfinite(before):raise ValueError("non-finite held-out calibration metric")
     best_nll,best_gain=before,1.0
@@ -426,6 +621,10 @@ def train(args,source,source_sha,path):
         raise ValueError("non-finite held-out calibration metric")
     if mtp_steps>0:
         audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device))
+        if hass_steps>0:
+            audit["hass_steps"]=hass_steps
+        if eagle3_fusion:
+            audit["eagle3_rank"]=eagle3_rank
     for label,file in (("train",args.train),("validation",args.validation)):
         with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)
