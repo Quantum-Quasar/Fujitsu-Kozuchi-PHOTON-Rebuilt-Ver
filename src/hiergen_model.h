@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_vnni_kernels.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -192,6 +194,33 @@ public:
         return mtp_steps > 0;
     }
 
+    // Optional Round 12 shape-dispatched AVX-512 VNNI W4A8 / Int8 T-MAC LUT-16
+    // acceleration for learned hierarchy projections (opt-in; FP32 default unchanged).
+    void enable_vnni_lowbit_projections() {
+        chunk_down_q = photon_vnni::ShapeDispatchedLowBitMatrix::quantize(chunk_down.data(), rank, groups * width);
+        chunk_up_q = photon_vnni::ShapeDispatchedLowBitMatrix::quantize(chunk_up.data(), width, rank);
+        converter_down_q = photon_vnni::ShapeDispatchedLowBitMatrix::quantize(converter_down.data(), rank, width);
+        converter_up_q = photon_vnni::ShapeDispatchedLowBitMatrix::quantize(converter_up.data(), prefix * width, rank);
+        if (mtp_steps > 0) {
+            mtp_down_q = photon_vnni::ShapeDispatchedLowBitMatrix::quantize(mtp_down.data(), mtp_rank, 2 * width);
+            mtp_up_q = photon_vnni::ShapeDispatchedLowBitMatrix::quantize(mtp_up.data(), mtp_steps * width, mtp_rank);
+        }
+        vnni_lowbit_ready = true;
+    }
+
+    bool vnni_lowbit_enabled() const {
+        return vnni_lowbit_ready;
+    }
+
+    // Optional Round 12 BF16 Cone-B&B exact argmax index builder for LM head / vocab rows.
+    static photon_vnni::Bf16ConeBnBIndex build_bf16_cone_bnb_index(
+        const float * weights_fp32,
+        int vocab_size,
+        int dim,
+        const float * residual_norms = nullptr) {
+        return photon_vnni::Bf16ConeBnBIndex::build(weights_fp32, vocab_size, dim, residual_norms);
+    }
+
     std::vector<float> predict_mtp(const std::vector<float> & hidden,
                                    const std::vector<float> & token_emb,
                                    int steps) const {
@@ -261,6 +290,10 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    bool vnni_lowbit_ready = false;
+    photon_vnni::ShapeDispatchedLowBitMatrix chunk_down_q, chunk_up_q;
+    photon_vnni::ShapeDispatchedLowBitMatrix converter_down_q, converter_up_q;
+    photon_vnni::ShapeDispatchedLowBitMatrix mtp_down_q, mtp_up_q;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
