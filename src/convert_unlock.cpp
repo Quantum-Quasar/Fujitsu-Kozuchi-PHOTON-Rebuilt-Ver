@@ -76,6 +76,31 @@ static int argument(const char * value, int min, int max) {
     return number;
 }
 
+// 8-way unrolled sum-of-squares accumulator to break FP dependency chains on
+// wide embedding/hidden vectors while preserving IEEE-754 double precision.
+static inline double sum_squares_8acc(const float * data, size_t count) {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    double s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+    const size_t limit = count & ~size_t(7);
+    size_t i = 0;
+    for (; i < limit; i += 8) {
+        const double v0 = data[i + 0]; s0 += v0 * v0;
+        const double v1 = data[i + 1]; s1 += v1 * v1;
+        const double v2 = data[i + 2]; s2 += v2 * v2;
+        const double v3 = data[i + 3]; s3 += v3 * v3;
+        const double v4 = data[i + 4]; s4 += v4 * v4;
+        const double v5 = data[i + 5]; s5 += v5 * v5;
+        const double v6 = data[i + 6]; s6 += v6 * v6;
+        const double v7 = data[i + 7]; s7 += v7 * v7;
+    }
+    double tail = 0.0;
+    for (; i < count; ++i) {
+        const double v = data[i];
+        tail += v * v;
+    }
+    return ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + tail;
+}
+
 // Read only the GGUF directory. Each embedding row is read on demand from the
 // same file that supplies the original quantized MoE and attention tensors.
 class Weights {
@@ -139,6 +164,23 @@ public:
             if (ptr != MAP_FAILED) {
                 mapped_base = static_cast<const uint8_t *>(ptr);
                 mapped_size = static_cast<size_t>(file_size);
+#ifdef __linux__
+                // Bound MADV_RANDOM to the random-access token embedding table
+                // to prevent wasteful OS readahead I/O during sparse lookups.
+                const size_t emb_bytes = row_bytes * static_cast<size_t>(rows);
+                if (offset < mapped_size && emb_bytes > 0) {
+                    const long page_size = ::sysconf(_SC_PAGESIZE);
+                    if (page_size > 0) {
+                        const size_t ps = static_cast<size_t>(page_size);
+                        const size_t aligned_off = (offset / ps) * ps;
+                        const size_t end_off = std::min(mapped_size, offset + emb_bytes);
+                        if (end_off > aligned_off) {
+                            (void)::madvise(const_cast<uint8_t *>(mapped_base) + aligned_off,
+                                            end_off - aligned_off, MADV_RANDOM);
+                        }
+                    }
+                }
+#endif
             } else {
                 ::close(mapped_fd);
                 mapped_fd = -1;
@@ -175,20 +217,32 @@ public:
     }
 
     void normalized_embedding_into(llama_token token, float * dst) {
+        if (!norm_cache_initialized) {
+            norm_cache_tags.fill(LLAMA_TOKEN_NULL);
+            norm_cache_data.resize(kNormEmbCacheSlots * static_cast<size_t>(width));
+            norm_cache_initialized = true;
+        }
+        const size_t slot = (static_cast<uint32_t>(token) * 2654435761u) & (kNormEmbCacheSlots - 1);
+        float * cached = norm_cache_data.data() + slot * static_cast<size_t>(width);
+        if (token >= 0 && norm_cache_tags[slot] == token) {
+            std::memcpy(dst, cached, static_cast<size_t>(width) * sizeof(float));
+            return;
+        }
         if (!inkling_input) {
             embedding_into(token, dst);
+            std::memcpy(cached, dst, static_cast<size_t>(width) * sizeof(float));
+            norm_cache_tags[slot] = token;
             return;
         }
         ensure_embedding_norm();
         embedding_into(token, dst);
-        double squared = 0.0;
-        for (int column = 0; column < width; ++column) {
-            squared += static_cast<double>(dst[column] * dst[column]);
-        }
-        const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
+        const double squared = sum_squares_8acc(dst, static_cast<size_t>(width));
+        const float inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
         for (int column = 0; column < width; ++column) {
             dst[column] = dst[column] * inverse_rms * embedding_norm[column];
         }
+        std::memcpy(cached, dst, static_cast<size_t>(width) * sizeof(float));
+        norm_cache_tags[slot] = token;
     }
 
     std::vector<float> normalized_embedding(llama_token token) {
@@ -287,6 +341,87 @@ public:
             result.emplace_back(row, row + vocabulary);
         }
         return result;
+    }
+
+    // Extract a shortlisted subset of rows from output.weight (or tied token_embd.weight)
+    // into contiguous F32 buffers for FR-Spec draft projection.
+    bool extract_output_rows(const std::vector<llama_token> & shortlist_ids,
+                             std::vector<float> & out_w,
+                             std::vector<float> & out_b) {
+        if (shortlist_ids.empty()) {
+            out_w.clear();
+            out_b.clear();
+            return false;
+        }
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
+            gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
+        if (!header) return false;
+        int64_t index = gguf_find_tensor(header.get(), "output.weight");
+        if (index < 0) index = gguf_find_tensor(header.get(), "token_embd.weight");
+        if (index < 0) return false;
+        const auto * shape = gguf_get_tensor_ne(header.get(), index);
+        if (shape[0] != width || shape[1] <= 0) return false;
+        const int64_t total_rows = shape[1];
+        const ggml_type w_type = gguf_get_tensor_type(header.get(), index);
+        const auto w_to_float = w_type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(w_type)->to_float;
+        if (w_type != GGML_TYPE_F32 && !w_to_float) return false;
+        const size_t data_offset = gguf_get_data_offset(header.get());
+        const size_t w_offset = data_offset + gguf_get_tensor_offset(header.get(), index);
+        const size_t w_row_bytes = ggml_row_size(w_type, width);
+
+        out_w.resize(shortlist_ids.size() * static_cast<size_t>(width));
+        std::vector<uint8_t> scratch;
+        if (mapped_base == nullptr) scratch.resize(w_row_bytes);
+        for (size_t i = 0; i < shortlist_ids.size(); ++i) {
+            const llama_token tok = shortlist_ids[i];
+            require(tok >= 0 && tok < total_rows, "FR-Spec shortlist token out of bounds");
+            const size_t pos = w_offset + w_row_bytes * static_cast<size_t>(tok);
+            const void * src_ptr = nullptr;
+            if (mapped_base != nullptr) {
+                src_ptr = mapped_base + pos;
+            } else {
+                file.clear();
+                file.seekg(static_cast<std::streamoff>(pos));
+                require(bool(file.read(reinterpret_cast<char *>(scratch.data()), w_row_bytes)),
+                        "could not read FR-Spec output row");
+                src_ptr = scratch.data();
+            }
+            float * dst_ptr = out_w.data() + i * static_cast<size_t>(width);
+            if (w_type == GGML_TYPE_F32) {
+                std::memcpy(dst_ptr, src_ptr, w_row_bytes);
+            } else {
+                w_to_float(src_ptr, dst_ptr, width);
+            }
+        }
+        out_b.clear();
+        const int64_t bias_index = gguf_find_tensor(header.get(), "output.bias");
+        if (bias_index >= 0) {
+            const ggml_type b_type = gguf_get_tensor_type(header.get(), bias_index);
+            const size_t b_offset = data_offset + gguf_get_tensor_offset(header.get(), bias_index);
+            const size_t b_bytes = ggml_row_size(b_type, total_rows);
+            std::vector<float> full_bias(static_cast<size_t>(total_rows));
+            std::vector<uint8_t> b_raw(b_bytes);
+            if (mapped_base != nullptr) {
+                std::memcpy(b_raw.data(), mapped_base + b_offset, b_bytes);
+            } else {
+                file.clear();
+                file.seekg(static_cast<std::streamoff>(b_offset));
+                require(bool(file.read(reinterpret_cast<char *>(b_raw.data()), b_bytes)),
+                        "could not read FR-Spec output bias");
+            }
+            if (b_type == GGML_TYPE_F32) {
+                std::memcpy(full_bias.data(), b_raw.data(), b_bytes);
+            } else if (const auto b_to_float = ggml_get_type_traits(b_type)->to_float) {
+                b_to_float(b_raw.data(), full_bias.data(), static_cast<int64_t>(total_rows));
+            } else {
+                return true;
+            }
+            out_b.resize(shortlist_ids.size());
+            for (size_t i = 0; i < shortlist_ids.size(); ++i) {
+                out_b[i] = full_bias[static_cast<size_t>(shortlist_ids[i])];
+            }
+        }
+        return true;
     }
 
     fs::path path;
@@ -414,6 +549,10 @@ private:
     ggml_tensor * out_logits = nullptr;
     int out_graph_count = 0;
     std::vector<float> out_flat;
+    static constexpr size_t kNormEmbCacheSlots = 1024;
+    std::array<llama_token, kNormEmbCacheSlots> norm_cache_tags{};
+    std::vector<float> norm_cache_data;
+    bool norm_cache_initialized = false;
 };
 
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
@@ -941,10 +1080,7 @@ private:
 };
 
 static float rms(const std::vector<float> & values) {
-    double squares = 0;
-    for (float value : values) {
-        squares += double(value) * value;
-    }
+    const double squares = sum_squares_8acc(values.data(), values.size());
     return static_cast<float>(std::sqrt(squares / values.size()));
 }
 
@@ -1409,31 +1545,87 @@ public:
             }
         }
         const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
-            return record.has_reference && record.end <= bridge && !excluded(record) && record.terms;
+            return record.has_reference && record.end <= bridge && !excluded(record) &&
+                   (record.terms != 0 || record.char3_score >= 0.15);
         }) >= 2;
+
+        // Khuller-Moss-Naor (KMN) budgeted selection over hybrid BM25 + Char-3gram + RRF scores:
+        // Compare Pass A (greedy by marginal utility density per token) against Pass B
+        // (best single feasible record) under the strict token budget `remaining`.
+        const auto record_utility = [&](const Record & rec, uint32_t cov) -> double {
+            const uint32_t new_terms = rec.terms & ~cov;
+            const bool has_char3_signal = (cov == 0 || new_terms != 0) ? (rec.char3_score >= 0.15)
+                                                                        : (rec.char3_score >= 0.25);
+            if (!new_terms && !has_char3_signal) return 0.0;
+            const double hybrid = rec.phrase_score +
+                                  record_score(rec.terms) +
+                                  record_score(new_terms) +
+                                  0.65 * rec.bm25_score +
+                                  3.0 * rec.char3_score +
+                                  12.0 * rec.rrf_score;
+            return hybrid * (rec.has_reference ? 2.0 : 1.0);
+        };
+        const auto eligible = [&](size_t i, int budget_left, const std::vector<size_t> & picked) {
+            const auto & rec = records[i];
+            if (rec.end > bridge || rec.end - rec.start > budget_left || excluded(rec) ||
+                (focused_reference && !rec.has_reference)) {
+                return false;
+            }
+            return std::find(picked.begin(), picked.end(), i) == picked.end();
+        };
+
+        // Pass A: Greedy by marginal utility density (gain / token_cost)
+        std::vector<size_t> greedy_sel;
+        uint32_t greedy_cov = 0;
+        int greedy_rem = remaining;
+        double greedy_total = 0.0;
         for (int slot = 0; slot < 3; ++slot) {
-            double best = 0;
+            double best_density = 0.0;
+            double best_gain = 0.0;
             size_t found = records.size();
             for (size_t i = 0; i < records.size(); ++i) {
-                const auto & record = records[i];
-                if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
-                    (focused_reference && !record.has_reference) ||
-                    std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
-                const uint32_t new_terms = record.terms & ~covered;
-                if (!new_terms) continue;
-                const double value = (record.phrase_score + record_score(record.terms) +
-                                      record_score(new_terms)) * (record.has_reference ? 2 : 1);
-                if (value > best) {
-                    best = value;
+                if (!eligible(i, greedy_rem, greedy_sel)) continue;
+                const double gain = record_utility(records[i], greedy_cov);
+                if (gain <= 0.0) continue;
+                const int cost = std::max(1, records[i].end - records[i].start);
+                const double density = gain / static_cast<double>(cost);
+                if (density > best_density + 1e-12 ||
+                    (std::abs(density - best_density) <= 1e-12 && gain > best_gain)) {
+                    best_density = density;
+                    best_gain = gain;
                     found = i;
                 }
             }
             if (found == records.size()) break;
-            const auto & record = records[found];
-            covered |= record.terms;
-            remaining -= record.end - record.start;
-            selected.push_back(found);
+            greedy_cov |= records[found].terms;
+            greedy_rem -= (records[found].end - records[found].start);
+            greedy_total += best_gain;
+            greedy_sel.push_back(found);
         }
+
+        // Pass B: Best single feasible record under budget
+        size_t best_single = records.size();
+        double best_single_val = 0.0;
+        std::vector<size_t> empty_picked;
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (!eligible(i, remaining, empty_picked)) continue;
+            const double val = record_utility(records[i], 0);
+            if (val > best_single_val) {
+                best_single_val = val;
+                best_single = i;
+            }
+        }
+
+        if (best_single != records.size() && best_single_val > greedy_total + 1e-12) {
+            selected.push_back(best_single);
+            covered = records[best_single].terms;
+            remaining -= (records[best_single].end - records[best_single].start);
+        } else {
+            selected = std::move(greedy_sel);
+            covered = greedy_cov;
+            remaining = greedy_rem;
+        }
+        (void)covered;
         if (selected.size() < (s.kind == UserSpan::Kind::inkling ? 2u : 1u) &&
             std::none_of(records.begin(),records.end(),
                 excluded)) {
@@ -1493,10 +1685,56 @@ private:
         int start, end;
         uint32_t terms;
         double phrase_score;
+        double bm25_score;
+        double char3_score;
+        double rrf_score;
         bool excluded;
         bool suffix_excluded;
         bool has_reference;
     };
+
+    static std::vector<uint32_t> extract_char3_trigrams(std::string_view text) {
+        std::string norm;
+        norm.reserve(text.size());
+        for (unsigned char c : text) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            norm += (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
+        }
+        std::vector<uint32_t> grams;
+        if (norm.size() < 3) return grams;
+        grams.reserve(norm.size() - 2);
+        for (size_t i = 0; i + 2 < norm.size(); ++i) {
+            const uint32_t g = (static_cast<uint32_t>(static_cast<unsigned char>(norm[i])) << 16) |
+                               (static_cast<uint32_t>(static_cast<unsigned char>(norm[i + 1])) << 8) |
+                               static_cast<uint32_t>(static_cast<unsigned char>(norm[i + 2]));
+            grams.push_back(g);
+        }
+        std::sort(grams.begin(), grams.end());
+        grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
+        return grams;
+    }
+
+    static double char3_similarity(const std::vector<uint32_t> & a, const std::vector<uint32_t> & b) {
+        if (a.empty() || b.empty()) return 0.0;
+        size_t i = 0, j = 0, inter = 0;
+        while (i < a.size() && j < b.size()) {
+            if (a[i] == b[j]) {
+                ++inter;
+                ++i;
+                ++j;
+            } else if (a[i] < b[j]) {
+                ++i;
+            } else {
+                ++j;
+            }
+        }
+        if (inter == 0) return 0.0;
+        const double uni = static_cast<double>(a.size() + b.size() - inter);
+        const double jaccard = static_cast<double>(inter) / uni;
+        const double cosine = static_cast<double>(inter) /
+                              std::sqrt(static_cast<double>(a.size()) * static_cast<double>(b.size()));
+        return 0.5 * (jaccard + cosine);
+    }
 
     static std::string ascii_lower(std::string_view text) {
         std::string out;
@@ -1970,6 +2208,10 @@ private:
                 }
             }
         }
+        const auto query_trigrams = extract_char3_trigrams(query_text);
+        std::vector<std::array<int, 32>> cand_tfs;
+        std::array<int, 32> doc_freq{};
+        double total_doc_len = 0.0;
         for (const auto & line : candidates) {
             const auto [a,b] = line;
             if (b > query_start || b-a < 3 || b-a > max_rec ||
@@ -1978,20 +2220,26 @@ private:
                 })) continue;
             uint32_t terms = 0;
             double score = 0;
+            std::array<int, 32> tf{};
             for (int i=a; i<b; ++i) {
                 const int k = index.at(prompt[i]);
-                if (k >= 0) terms |= uint32_t{1} << k;
+                if (k >= 0) {
+                    if (tf[k] == 0) ++doc_freq[k];
+                    ++tf[k];
+                    terms |= uint32_t{1} << k;
+                }
                 if (i > a) {
                     const auto p = phrase_weights.find(join(prompt[i-1], prompt[i]));
                     if (p != phrase_weights.end()) score += p->second;
                 }
             }
+            std::string raw;
+            for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
+            const double char3 = char3_similarity(query_trigrams, extract_char3_trigrams(raw));
             bool excluded = false;
             bool suffix_excluded = false;
             bool has_reference = false;
             if (!labels.empty() || !references.empty()) {
-                std::string raw;
-                for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
                 if (!labels.empty()) {
                     const auto heading = record_heading(raw);
                     const auto normalized = ascii_lower(trim_spaces(heading));
@@ -2019,7 +2267,46 @@ private:
                     });
                 }
             }
-            records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference});
+            total_doc_len += static_cast<double>(b - a);
+            cand_tfs.push_back(tf);
+            records.push_back({a, b, terms, score, 0.0, char3, 0.0, excluded, suffix_excluded, has_reference});
+        }
+        if (!records.empty()) {
+            // Okapi BM25 (k1 = 1.2, b = 0.75) over candidate records
+            constexpr double k1 = 1.2;
+            constexpr double bm25_b = 0.75;
+            const double n_docs = static_cast<double>(records.size());
+            const double avgdl = std::max(1.0, total_doc_len / n_docs);
+            for (size_t r = 0; r < records.size(); ++r) {
+                const double dl = static_cast<double>(records[r].end - records[r].start);
+                double bm25 = 0.0;
+                for (size_t t = 0; t < query.size(); ++t) {
+                    const int f = cand_tfs[r][t];
+                    if (f <= 0) continue;
+                    const double df = static_cast<double>(doc_freq[t]);
+                    const double idf = std::log(1.0 + (n_docs - df + 0.5) / (df + 0.5));
+                    bm25 += idf * (static_cast<double>(f) * (k1 + 1.0)) /
+                            (static_cast<double>(f) + k1 * (1.0 - bm25_b + bm25_b * (dl / avgdl)));
+                }
+                records[r].bm25_score = bm25;
+            }
+            // Reciprocal Rank Fusion (RRF, k = 60) across BM25, Char-3gram, and IDF/phrase channels
+            constexpr double k_rrf = 60.0;
+            std::vector<size_t> order(records.size());
+            const auto apply_rrf_channel = [&](const auto & score_fn) {
+                std::iota(order.begin(), order.end(), 0);
+                std::sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
+                    return score_fn(records[lhs]) > score_fn(records[rhs]);
+                });
+                for (size_t rank = 0; rank < order.size(); ++rank) {
+                    const size_t idx = order[rank];
+                    if (score_fn(records[idx]) <= 0.0) break;
+                    records[idx].rrf_score += 1.0 / (k_rrf + static_cast<double>(rank + 1));
+                }
+            };
+            apply_rrf_channel([](const Record & rec) { return rec.bm25_score; });
+            apply_rrf_channel([](const Record & rec) { return rec.char3_score; });
+            apply_rrf_channel([&](const Record & rec) { return rec.phrase_score + record_score(rec.terms); });
         }
     }
 

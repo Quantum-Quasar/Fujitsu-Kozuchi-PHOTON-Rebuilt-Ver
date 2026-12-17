@@ -1,5 +1,896 @@
 #pragma once
 
+#ifdef PHOTON_HIERGEN_ALGO_ONLY
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+using llama_token = int32_t;
+#ifndef LLAMA_TOKEN_NULL
+static constexpr llama_token LLAMA_TOKEN_NULL = -1;
+#endif
+static inline void require(bool ok, const char * message) {
+    if (!ok) throw std::runtime_error(message);
+}
+static inline double sum_squares_8acc(const float * data, size_t count) {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    double s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+    const size_t limit = count & ~size_t(7);
+    size_t i = 0;
+    for (; i < limit; i += 8) {
+        const double v0 = data[i + 0]; s0 += v0 * v0;
+        const double v1 = data[i + 1]; s1 += v1 * v1;
+        const double v2 = data[i + 2]; s2 += v2 * v2;
+        const double v3 = data[i + 3]; s3 += v3 * v3;
+        const double v4 = data[i + 4]; s4 += v4 * v4;
+        const double v5 = data[i + 5]; s5 += v5 * v5;
+        const double v6 = data[i + 6]; s6 += v6 * v6;
+        const double v7 = data[i + 7]; s7 += v7 * v7;
+    }
+    double tail = 0.0;
+    for (; i < count; ++i) {
+        const double v = data[i];
+        tail += v * v;
+    }
+    return ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + tail;
+}
+static inline float rms(const std::vector<float> & values) {
+    const double squares = sum_squares_8acc(values.data(), values.size());
+    return static_cast<float>(std::sqrt(squares / values.size()));
+}
+#endif
+
+// ============================================================================
+// Round 8 Algorithmic Modules:
+//   1. FrSpecShortlist (FR-Spec vocabulary shortlisting for draft lm_head)
+//   2. eagle_residual_step & TokenTreeVerifier (EAGLE chained residual + 12-node tree)
+//   3. AdaptiveChunker (entropy/boundary adaptive chunking)
+//   4. MultiSlotCoarseReadout (multi-slot P-query coarse attention readout)
+//   5. HybridRecallScorer (BM25 + Char-3gram + Dense RRF + Khuller-Moss-Naor)
+// ============================================================================
+
+static inline float photon_silu(float x) {
+    return x >= 0.0f ? x / (1.0f + std::exp(-x))
+                     : (x * std::exp(x)) / (1.0f + std::exp(x));
+}
+
+static inline float dot_8acc(const float * a, const float * b, size_t n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    const size_t limit = n & ~size_t(7);
+    size_t i = 0;
+    for (; i < limit; i += 8) {
+        s0 += a[i + 0] * b[i + 0];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        s4 += a[i + 4] * b[i + 4];
+        s5 += a[i + 5] * b[i + 5];
+        s6 += a[i + 6] * b[i + 6];
+        s7 += a[i + 7] * b[i + 7];
+    }
+    float tail = 0.0f;
+    for (; i < n; ++i) {
+        tail += a[i] * b[i];
+    }
+    return ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + tail;
+}
+
+// 1. FR-Spec Vocabulary Shortlisting:
+// Streams only the V_short (default 8192, typical 8192-16384) frequent rows of
+// output.weight during speculative draft projection, cutting draft-head memory
+// bandwidth by 91.8-95.9% on 152k-200k vocabularies while mapping indices back
+// to full-vocab token IDs for exact lossless target verification.
+class FrSpecShortlist {
+public:
+    static constexpr int kDefaultShortlistSize = 8192;
+    static constexpr int kRecommendedMaxShortlistSize = 16384;
+
+    void build_from_frequencies(const std::vector<double> & token_freqs,
+                                int shortlist_size = kDefaultShortlistSize) {
+        require(!token_freqs.empty(), "FR-Spec token frequency table is empty");
+        const int full_v = static_cast<int>(token_freqs.size());
+        const int v_short = std::clamp(shortlist_size, 1, full_v);
+        std::vector<int> order(static_cast<size_t>(full_v));
+        std::iota(order.begin(), order.end(), 0);
+        std::partial_sort(order.begin(), order.begin() + v_short, order.end(),
+            [&](int a, int b) {
+                if (token_freqs[static_cast<size_t>(a)] != token_freqs[static_cast<size_t>(b)]) {
+                    return token_freqs[static_cast<size_t>(a)] > token_freqs[static_cast<size_t>(b)];
+                }
+                return a < b;
+            });
+        std::vector<llama_token> ids;
+        ids.reserve(static_cast<size_t>(v_short));
+        for (int i = 0; i < v_short; ++i) {
+            ids.push_back(static_cast<llama_token>(order[static_cast<size_t>(i)]));
+        }
+        build_from_token_ids(ids, full_v);
+    }
+
+    void build_from_token_ids(const std::vector<llama_token> & ids, int full_vocab) {
+        require(full_vocab > 0 && !ids.empty() && static_cast<int>(ids.size()) <= full_vocab,
+                "invalid FR-Spec shortlist specification");
+        full_vocab_ = full_vocab;
+        short_to_full_ = ids;
+        full_to_short_.assign(static_cast<size_t>(full_vocab), -1);
+        for (size_t i = 0; i < short_to_full_.size(); ++i) {
+            const llama_token tok = short_to_full_[i];
+            require(tok >= 0 && tok < full_vocab_, "FR-Spec shortlist token out of range");
+            require(full_to_short_[static_cast<size_t>(tok)] < 0, "duplicate token in FR-Spec shortlist");
+            full_to_short_[static_cast<size_t>(tok)] = static_cast<int32_t>(i);
+        }
+        short_weight_.clear();
+        short_bias_.clear();
+        width_ = 0;
+    }
+
+    void pack_weights(const float * full_weight, const float * full_bias, int hidden_width) {
+        require(!short_to_full_.empty() && full_weight != nullptr && hidden_width > 0,
+                "invalid FR-Spec weight packing inputs");
+        width_ = hidden_width;
+        const size_t v_short = short_to_full_.size();
+        const size_t w = static_cast<size_t>(hidden_width);
+        short_weight_.resize(v_short * w);
+        for (size_t i = 0; i < v_short; ++i) {
+            const size_t full_row = static_cast<size_t>(short_to_full_[i]);
+            std::memcpy(short_weight_.data() + i * w,
+                        full_weight + full_row * w,
+                        w * sizeof(float));
+        }
+        short_bias_.clear();
+        if (full_bias != nullptr) {
+            short_bias_.resize(v_short);
+            for (size_t i = 0; i < v_short; ++i) {
+                short_bias_[i] = full_bias[static_cast<size_t>(short_to_full_[i])];
+            }
+        }
+    }
+
+    void set_packed_weights(std::vector<float> packed_weight,
+                            std::vector<float> packed_bias,
+                            int hidden_width) {
+        require(!short_to_full_.empty() && hidden_width > 0 &&
+                    packed_weight.size() == short_to_full_.size() * static_cast<size_t>(hidden_width),
+                "FR-Spec packed weight shape mismatch");
+        require(packed_bias.empty() || packed_bias.size() == short_to_full_.size(),
+                "FR-Spec packed bias shape mismatch");
+        width_ = hidden_width;
+        short_weight_ = std::move(packed_weight);
+        short_bias_ = std::move(packed_bias);
+    }
+
+    std::vector<std::vector<float>> project_shortlist(const float * hiddens, int count) const {
+        require(ready() && hiddens != nullptr && count > 0, "FR-Spec shortlist not ready for projection");
+        const size_t v_short = short_to_full_.size();
+        const size_t w = static_cast<size_t>(width_);
+        const bool has_bias = !short_bias_.empty();
+        std::vector<std::vector<float>> logits(static_cast<size_t>(count), std::vector<float>(v_short));
+        for (int b = 0; b < count; ++b) {
+            const float * h = hiddens + static_cast<size_t>(b) * w;
+            float * out = logits[static_cast<size_t>(b)].data();
+            for (size_t r = 0; r < v_short; ++r) {
+                const float * w_row = short_weight_.data() + r * w;
+                out[r] = dot_8acc(w_row, h, w) + (has_bias ? short_bias_[r] : 0.0f);
+            }
+        }
+        return logits;
+    }
+
+    std::vector<std::vector<float>> project_shortlist(const std::vector<float> & hiddens, int count) const {
+        require(static_cast<size_t>(count) * static_cast<size_t>(width_) == hiddens.size(),
+                "FR-Spec hidden batch size mismatch");
+        return project_shortlist(hiddens.data(), count);
+    }
+
+    static std::vector<std::vector<float>> project_full_reference(const float * full_weight,
+                                                                  const float * full_bias,
+                                                                  const float * hiddens,
+                                                                  int count,
+                                                                  int hidden_width,
+                                                                  int full_vocab) {
+        require(full_weight != nullptr && hiddens != nullptr && count > 0 && hidden_width > 0 && full_vocab > 0,
+                "invalid full reference projection inputs");
+        const size_t w = static_cast<size_t>(hidden_width);
+        const size_t v = static_cast<size_t>(full_vocab);
+        std::vector<std::vector<float>> logits(static_cast<size_t>(count), std::vector<float>(v));
+        for (int b = 0; b < count; ++b) {
+            const float * h = hiddens + static_cast<size_t>(b) * w;
+            float * out = logits[static_cast<size_t>(b)].data();
+            for (size_t r = 0; r < v; ++r) {
+                const float * w_row = full_weight + r * w;
+                out[r] = dot_8acc(w_row, h, w) + (full_bias ? full_bias[r] : 0.0f);
+            }
+        }
+        return logits;
+    }
+
+    llama_token to_full_token(int short_idx) const {
+        require(short_idx >= 0 && static_cast<size_t>(short_idx) < short_to_full_.size(),
+                "FR-Spec shortlist index out of range");
+        return short_to_full_[static_cast<size_t>(short_idx)];
+    }
+
+    int to_short_index(llama_token full_tok) const {
+        if (full_tok < 0 || static_cast<size_t>(full_tok) >= full_to_short_.size()) {
+            return -1;
+        }
+        return full_to_short_[static_cast<size_t>(full_tok)];
+    }
+
+    llama_token greedy_token(const std::vector<float> & short_logits) const {
+        require(short_logits.size() == short_to_full_.size(), "FR-Spec logit vector size mismatch");
+        const auto best = std::max_element(short_logits.begin(), short_logits.end());
+        require(std::isfinite(*best), "FR-Spec non-finite draft logit");
+        return short_to_full_[static_cast<size_t>(best - short_logits.begin())];
+    }
+
+    // Expands a shortlisted draft probability vector to full-vocab support
+    // (0.0 outside the shortlist) for exact lossless speculative verification.
+    std::vector<double> expand_probs_to_full(const std::vector<double> & short_probs) const {
+        require(short_probs.size() == short_to_full_.size(), "FR-Spec probability vector size mismatch");
+        std::vector<double> full(static_cast<size_t>(full_vocab_), 0.0);
+        for (size_t i = 0; i < short_to_full_.size(); ++i) {
+            full[static_cast<size_t>(short_to_full_[i])] = short_probs[i];
+        }
+        return full;
+    }
+
+    bool ready() const { return !short_to_full_.empty() && width_ > 0 && !short_weight_.empty(); }
+    int shortlist_size() const { return static_cast<int>(short_to_full_.size()); }
+    int full_vocab_size() const { return full_vocab_; }
+    int width() const { return width_; }
+    const std::vector<llama_token> & ids() const { return short_to_full_; }
+    double bandwidth_ratio() const {
+        return full_vocab_ > 0 ? static_cast<double>(short_to_full_.size()) / static_cast<double>(full_vocab_) : 1.0;
+    }
+    double bandwidth_reduction_pct() const { return (1.0 - bandwidth_ratio()) * 100.0; }
+
+private:
+    int full_vocab_ = 0;
+    int width_ = 0;
+    std::vector<llama_token> short_to_full_;
+    std::vector<int32_t> full_to_short_;
+    std::vector<float> short_weight_;
+    std::vector<float> short_bias_;
+};
+
+// 2a. EAGLE-style chained residual MTP draft step:
+//     h_{t+k} = h_{t+k-1} + f_k(h_{t+k-1}, e(\hat{x}_{t+k-1}))
+static inline std::vector<float> eagle_residual_step(const std::vector<float> & prev_hidden,
+                                                     const std::vector<float> & prev_token_emb,
+                                                     const std::vector<float> & mtp_down,
+                                                     const std::vector<float> & mtp_up,
+                                                     int rank,
+                                                     int step_idx) {
+    const size_t width = prev_hidden.size();
+    require(width > 0 && prev_token_emb.size() == width && rank > 0 && step_idx >= 0,
+            "invalid EAGLE residual step arguments");
+    require(mtp_down.size() == static_cast<size_t>(rank) * (2 * width),
+            "invalid EAGLE mtp_down shape");
+    require(mtp_up.size() >= static_cast<size_t>(step_idx + 1) * width * static_cast<size_t>(rank),
+            "invalid EAGLE mtp_up shape");
+    const float hidden_rms = std::max(rms(prev_hidden), 1.0e-6f);
+    const float emb_rms = std::max(rms(prev_token_emb), 1.0e-6f);
+    std::vector<float> input(2 * width);
+    const float inv_h = 1.0f / hidden_rms;
+    const float inv_e = 1.0f / emb_rms;
+    for (size_t i = 0; i < width; ++i) {
+        input[i] = prev_hidden[i] * inv_h;
+        input[width + i] = prev_token_emb[i] * inv_e;
+    }
+    std::vector<float> latent(static_cast<size_t>(rank));
+    const size_t in_dim = 2 * width;
+    for (int r = 0; r < rank; ++r) {
+        const float v = dot_8acc(mtp_down.data() + static_cast<size_t>(r) * in_dim, input.data(), in_dim);
+        latent[static_cast<size_t>(r)] = photon_silu(v);
+    }
+    std::vector<float> next_hidden(width);
+    const size_t step_row_base = static_cast<size_t>(step_idx) * width;
+    for (size_t d = 0; d < width; ++d) {
+        const float * up_row = mtp_up.data() + (step_row_base + d) * static_cast<size_t>(rank);
+        const float delta = hidden_rms * dot_8acc(up_row, latent.data(), static_cast<size_t>(rank));
+        next_hidden[d] = prev_hidden[d] + delta;
+    }
+    return next_hidden;
+}
+
+// 2b. Compact Token-Tree Verifier (default 12-node candidate tree):
+// Maintains topological parent pointers and uint32_t causal ancestor bitmasks
+// and performs exact greedy or provably lossless multi-branch stochastic verification.
+class TokenTreeVerifier {
+public:
+    static constexpr int kDefaultTreeNodes = 12;
+    static constexpr int kMaxTreeNodes = 32;
+
+    struct TreeNode {
+        llama_token token = LLAMA_TOKEN_NULL;
+        int parent = -1;
+        int depth = 0;
+        uint32_t ancestor_mask = 0;
+        double draft_prob = 0.0;
+    };
+
+    struct TreeVerifyResult {
+        std::vector<llama_token> accepted_tokens;
+        std::vector<int> accepted_nodes;
+        llama_token bonus_token = LLAMA_TOKEN_NULL;
+        int last_accepted_node = 0;
+    };
+
+    void clear() { nodes_.clear(); }
+
+    int add_root(llama_token root_token) {
+        nodes_.clear();
+        nodes_.push_back({root_token, -1, 0, uint32_t{1}, 1.0});
+        return 0;
+    }
+
+    int add_child(int parent_idx, llama_token tok, double draft_prob = 0.0) {
+        require(!nodes_.empty(), "TokenTreeVerifier has no root");
+        require(static_cast<int>(nodes_.size()) < kMaxTreeNodes, "TokenTreeVerifier exceeds 32-node mask limit");
+        require(parent_idx >= 0 && parent_idx < static_cast<int>(nodes_.size()),
+                "TokenTreeVerifier invalid parent index");
+        const int idx = static_cast<int>(nodes_.size());
+        const auto & p = nodes_[static_cast<size_t>(parent_idx)];
+        const uint32_t mask = p.ancestor_mask | (uint32_t{1} << idx);
+        nodes_.push_back({tok, parent_idx, p.depth + 1, mask, draft_prob});
+        return idx;
+    }
+
+    // Builds the canonical 12-node EAGLE candidate tree (depth 3, branching [3, 2/2/1, 2/1]):
+    //   Root 0
+    //   ├── 1 -> {4 -> {9, 10}, 5}
+    //   ├── 2 -> {6 -> {11}, 7}
+    //   └── 3 -> {8}
+    void build_default_12_node_topology(llama_token root_token,
+                                        const std::array<llama_token, 11> & draft_tokens,
+                                        const std::array<double, 11> & draft_probs = {}) {
+        static constexpr std::array<int, 11> kParents = {0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 6};
+        add_root(root_token);
+        for (size_t i = 0; i < 11; ++i) {
+            add_child(kParents[i], draft_tokens[i], draft_probs[i]);
+        }
+    }
+
+    bool validate_topology() const {
+        if (nodes_.empty() || static_cast<int>(nodes_.size()) > kMaxTreeNodes) return false;
+        if (nodes_[0].parent != -1 || nodes_[0].depth != 0 || nodes_[0].ancestor_mask != uint32_t{1}) {
+            return false;
+        }
+        for (size_t i = 1; i < nodes_.size(); ++i) {
+            const int p = nodes_[i].parent;
+            if (p < 0 || p >= static_cast<int>(i)) return false;
+            if (nodes_[i].depth != nodes_[static_cast<size_t>(p)].depth + 1) return false;
+            const uint32_t expected_mask = nodes_[static_cast<size_t>(p)].ancestor_mask | (uint32_t{1} << i);
+            if (nodes_[i].ancestor_mask != expected_mask) return false;
+        }
+        return true;
+    }
+
+    TreeVerifyResult verify_greedy(const std::vector<std::vector<float>> & target_logits) const {
+        require(validate_topology(), "invalid TokenTreeVerifier topology");
+        require(target_logits.size() == nodes_.size(), "target logits count must match tree node count");
+        TreeVerifyResult res;
+        int cur = 0;
+        while (true) {
+            const auto & row = target_logits[static_cast<size_t>(cur)];
+            require(!row.empty(), "empty target logit row");
+            const auto best = std::max_element(row.begin(), row.end());
+            require(std::isfinite(*best), "non-finite target logit in tree verification");
+            const llama_token target_tok = static_cast<llama_token>(best - row.begin());
+
+            int matched_child = -1;
+            for (int i = cur + 1; i < static_cast<int>(nodes_.size()); ++i) {
+                if (nodes_[static_cast<size_t>(i)].parent == cur &&
+                    nodes_[static_cast<size_t>(i)].token == target_tok) {
+                    matched_child = i;
+                    break;
+                }
+            }
+            if (matched_child >= 0) {
+                res.accepted_nodes.push_back(matched_child);
+                res.accepted_tokens.push_back(target_tok);
+                cur = matched_child;
+            } else {
+                res.bonus_token = target_tok;
+                res.last_accepted_node = cur;
+                break;
+            }
+        }
+        return res;
+    }
+
+    // Exact lossless multi-branch stochastic tree verification:
+    // At node cur with distinct children C = {c_1..c_m} and draft probs q_{c},
+    // accept child c with probability min(p(x_c), q_c); otherwise sample from
+    // normalized residual max(0, p(x) - q_C(x)). Total marginal equals p(x) identically.
+    TreeVerifyResult verify_stochastic(const std::vector<std::vector<float>> & target_logits,
+                                       float temperature,
+                                       float top_p,
+                                       std::mt19937_64 & rng) const {
+        require(validate_topology(), "invalid TokenTreeVerifier topology");
+        require(target_logits.size() == nodes_.size(), "target logits count must match tree node count");
+        require(temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f, "invalid tree sampling parameters");
+
+        const auto compute_probs = [&](const std::vector<float> & logits) {
+            const float peak = *std::max_element(logits.begin(), logits.end());
+            require(std::isfinite(peak), "non-finite target logit");
+            const double inv_t = 1.0 / static_cast<double>(temperature);
+            std::vector<double> p(logits.size(), 0.0);
+            double sum = 0.0;
+            for (size_t i = 0; i < logits.size(); ++i) {
+                if (std::isfinite(logits[i])) {
+                    const double w = std::exp((static_cast<double>(logits[i]) - peak) * inv_t);
+                    p[i] = w;
+                    sum += w;
+                }
+            }
+            const double inv_sum = 1.0 / sum;
+            for (double & v : p) v *= inv_sum;
+            if (top_p < 1.0f) {
+                std::vector<size_t> order(p.size());
+                std::iota(order.begin(), order.end(), 0);
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return p[a] > p[b]; });
+                double kept = 0.0;
+                size_t cut = 0;
+                for (; cut < order.size(); ++cut) {
+                    kept += p[order[cut]];
+                    if (kept >= static_cast<double>(top_p)) { ++cut; break; }
+                }
+                std::vector<double> filt(p.size(), 0.0);
+                const double inv_k = 1.0 / kept;
+                for (size_t i = 0; i < cut; ++i) filt[order[i]] = p[order[i]] * inv_k;
+                p.swap(filt);
+            }
+            return p;
+        };
+
+        const auto sample_dist = [&](const std::vector<double> & dist) -> llama_token {
+            const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+            double cum = 0.0;
+            llama_token fallback = 0;
+            for (size_t i = 0; i < dist.size(); ++i) {
+                if (dist[i] > 0.0) {
+                    fallback = static_cast<llama_token>(i);
+                    cum += dist[i];
+                    if (u < cum) return fallback;
+                }
+            }
+            return fallback;
+        };
+
+        TreeVerifyResult res;
+        int cur = 0;
+        while (true) {
+            const auto p = compute_probs(target_logits[static_cast<size_t>(cur)]);
+            std::vector<int> children;
+            for (int i = cur + 1; i < static_cast<int>(nodes_.size()); ++i) {
+                if (nodes_[static_cast<size_t>(i)].parent == cur) {
+                    children.push_back(i);
+                }
+            }
+            if (children.empty()) {
+                res.bonus_token = sample_dist(p);
+                res.last_accepted_node = cur;
+                break;
+            }
+            // Deduplicate sibling token coverage and compute acceptance intervals
+            std::vector<double> q_cov(p.size(), 0.0);
+            std::vector<double> accept_mass(children.size(), 0.0);
+            double total_accept = 0.0;
+            for (size_t ci = 0; ci < children.size(); ++ci) {
+                const auto & child = nodes_[static_cast<size_t>(children[ci])];
+                const llama_token tok = child.token;
+                if (tok < 0 || static_cast<size_t>(tok) >= p.size() || child.draft_prob <= 0.0) continue;
+                const double avail = std::max(0.0, p[static_cast<size_t>(tok)] - q_cov[static_cast<size_t>(tok)]);
+                const double m = std::min(avail, child.draft_prob);
+                accept_mass[ci] = m;
+                q_cov[static_cast<size_t>(tok)] += m;
+                total_accept += m;
+            }
+            const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+            int accepted_child = -1;
+            if (u < total_accept) {
+                double cum = 0.0;
+                for (size_t ci = 0; ci < children.size(); ++ci) {
+                    cum += accept_mass[ci];
+                    if (u < cum) {
+                        accepted_child = children[ci];
+                        break;
+                    }
+                }
+            }
+            if (accepted_child >= 0) {
+                res.accepted_nodes.push_back(accepted_child);
+                res.accepted_tokens.push_back(nodes_[static_cast<size_t>(accepted_child)].token);
+                cur = accepted_child;
+            } else {
+                std::vector<double> residual(p.size(), 0.0);
+                double rsum = 0.0;
+                for (size_t i = 0; i < p.size(); ++i) {
+                    const double diff = p[i] - q_cov[i];
+                    if (diff > 0.0) {
+                        residual[i] = diff;
+                        rsum += diff;
+                    }
+                }
+                if (rsum > 0.0) {
+                    const double inv_r = 1.0 / rsum;
+                    for (double & v : residual) v *= inv_r;
+                    res.bonus_token = sample_dist(residual);
+                } else {
+                    res.bonus_token = sample_dist(p);
+                }
+                res.last_accepted_node = cur;
+                break;
+            }
+        }
+        return res;
+    }
+
+    const std::vector<TreeNode> & nodes() const { return nodes_; }
+    int size() const { return static_cast<int>(nodes_.size()); }
+
+private:
+    std::vector<TreeNode> nodes_;
+};
+
+// 3. Adaptive Entropy/Boundary Chunking Helper:
+// Partitions a token sequence into variable-length chunks in [min_chunk, max_chunk],
+// preferring local maxima of surprisal/cosine-shift or structural boundaries.
+class AdaptiveChunker {
+public:
+    struct ChunkSpan {
+        int start = 0;
+        int end = 0;
+        double boundary_score = 0.0;
+    };
+
+    static std::vector<double> compute_entropy_proxy(const std::vector<std::vector<float>> & embeddings,
+                                                     const std::vector<bool> & structural_breaks = {}) {
+        const size_t n = embeddings.size();
+        std::vector<double> scores(n, 0.0);
+        for (size_t i = 1; i < n; ++i) {
+            const auto & prev = embeddings[i - 1];
+            const auto & curr = embeddings[i];
+            double cosine_shift = 0.0;
+            if (prev.size() == curr.size() && !prev.empty()) {
+                const double dot = static_cast<double>(dot_8acc(prev.data(), curr.data(), prev.size()));
+                const double n1 = std::sqrt(sum_squares_8acc(prev.data(), prev.size()));
+                const double n2 = std::sqrt(sum_squares_8acc(curr.data(), curr.size()));
+                if (n1 > 1e-12 && n2 > 1e-12) {
+                    const double cos_sim = std::clamp(dot / (n1 * n2), -1.0, 1.0);
+                    cosine_shift = 0.5 * (1.0 - cos_sim);
+                }
+            }
+            const double struct_bonus = (i < structural_breaks.size() && structural_breaks[i]) ? 0.65 : 0.0;
+            scores[i] = cosine_shift + struct_bonus;
+        }
+        return scores;
+    }
+
+    static std::vector<ChunkSpan> partition(int total_tokens,
+                                            const std::vector<double> & boundary_scores,
+                                            int min_chunk,
+                                            int max_chunk,
+                                            double threshold = 0.5) {
+        require(total_tokens >= 0 && min_chunk > 0 && max_chunk >= min_chunk,
+                "invalid AdaptiveChunker parameters");
+        std::vector<ChunkSpan> spans;
+        int pos = 0;
+        while (pos < total_tokens) {
+            const int remaining = total_tokens - pos;
+            if (remaining <= max_chunk) {
+                spans.push_back({pos, total_tokens, 0.0});
+                break;
+            }
+            const int lo = pos + min_chunk;
+            const int hi = pos + max_chunk;
+            int best_cut = hi;
+            double best_score = -1.0;
+            for (int cut = lo; cut <= hi; ++cut) {
+                const double s = (cut < static_cast<int>(boundary_scores.size()))
+                    ? boundary_scores[static_cast<size_t>(cut)] : 0.0;
+                if (s >= threshold && s > best_score) {
+                    best_score = s;
+                    best_cut = cut;
+                }
+            }
+            spans.push_back({pos, best_cut, best_score > 0.0 ? best_score : 0.0});
+            pos = best_cut;
+        }
+        return spans;
+    }
+};
+
+// 4. Multi-slot P-query Coarse Readout Helper:
+// Projects M coarse chunk latents [M x d] into P prefix summary slots [P x d]
+// via scaled dot-product cross-attention over P query vectors.
+class MultiSlotCoarseReadout {
+public:
+    MultiSlotCoarseReadout(int num_queries, int width, float output_scale = 1.0f)
+        : num_queries_(num_queries), width_(width), output_scale_(output_scale) {
+        require(num_queries_ > 0 && width_ > 0 && output_scale_ > 0.0f,
+                "invalid MultiSlotCoarseReadout parameters");
+        queries_.resize(static_cast<size_t>(num_queries_) * static_cast<size_t>(width_));
+        // Deterministic orthogonalized sinusoidal basis queries by default
+        constexpr double pi = 3.14159265358979323846;
+        for (int p = 0; p < num_queries_; ++p) {
+            float * q = queries_.data() + static_cast<size_t>(p) * static_cast<size_t>(width_);
+            for (int d = 0; d < width_; ++d) {
+                const double angle = pi * (static_cast<double>(p) + 0.5) * (static_cast<double>(d) + 0.5) /
+                                     static_cast<double>(width_);
+                q[d] = static_cast<float>(std::cos(angle));
+            }
+            const double norm = std::sqrt(sum_squares_8acc(q, static_cast<size_t>(width_)) / width_);
+            if (norm > 1e-6) {
+                const float inv = static_cast<float>(1.0 / norm);
+                for (int d = 0; d < width_; ++d) q[d] *= inv;
+            }
+        }
+    }
+
+    void set_queries(std::vector<float> flat_queries) {
+        require(flat_queries.size() == static_cast<size_t>(num_queries_) * static_cast<size_t>(width_),
+                "MultiSlotCoarseReadout query shape mismatch");
+        queries_ = std::move(flat_queries);
+    }
+
+    std::vector<std::vector<float>> readout(const std::vector<std::vector<float>> & coarse_latents) const {
+        require(!coarse_latents.empty(), "MultiSlotCoarseReadout requires at least one coarse latent");
+        const size_t m = coarse_latents.size();
+        const size_t w = static_cast<size_t>(width_);
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(width_));
+        std::vector<std::vector<float>> out(static_cast<size_t>(num_queries_), std::vector<float>(w, 0.0f));
+        std::vector<float> attn(m);
+        for (int p = 0; p < num_queries_; ++p) {
+            const float * q = queries_.data() + static_cast<size_t>(p) * w;
+            float peak = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < m; ++i) {
+                require(coarse_latents[i].size() == w, "coarse latent width mismatch");
+                const float logit = dot_8acc(q, coarse_latents[i].data(), w) * inv_sqrt_d;
+                attn[i] = logit;
+                peak = std::max(peak, logit);
+            }
+            float sum = 0.0f;
+            for (size_t i = 0; i < m; ++i) {
+                attn[i] = std::exp(attn[i] - peak);
+                sum += attn[i];
+            }
+            const float inv_sum = 1.0f / std::max(sum, 1.0e-12f);
+            float * dst = out[static_cast<size_t>(p)].data();
+            for (size_t i = 0; i < m; ++i) {
+                const float weight = attn[i] * inv_sum;
+                const float * src = coarse_latents[i].data();
+                for (size_t d = 0; d < w; ++d) {
+                    dst[d] += weight * src[d];
+                }
+            }
+            const float cur_rms = std::max(rms(out[static_cast<size_t>(p)]), 1.0e-6f);
+            const float scale = output_scale_ / cur_rms;
+            for (size_t d = 0; d < w; ++d) dst[d] *= scale;
+        }
+        return out;
+    }
+
+    int num_queries() const { return num_queries_; }
+    int width() const { return width_; }
+
+private:
+    int num_queries_ = 0;
+    int width_ = 0;
+    float output_scale_ = 1.0f;
+    std::vector<float> queries_;
+};
+
+// 5. Standalone Hybrid BM25 + Char-3gram + Dense RRF + Khuller-Moss-Naor Recall Helper:
+// Mirrors PromptRecall's upgraded retrieval pipeline for modular composition & verification.
+class HybridRecallScorer {
+public:
+    struct Candidate {
+        int id = 0;
+        int token_cost = 1;
+        std::string text;
+        std::vector<float> dense_embedding; // optional
+    };
+
+    struct ScoredCandidate {
+        int id = 0;
+        int token_cost = 1;
+        double bm25 = 0.0;
+        double char3 = 0.0;
+        double dense = 0.0;
+        double rrf = 0.0;
+        double hybrid_utility = 0.0;
+    };
+
+    static std::vector<std::string> tokenize_words(std::string_view text) {
+        std::vector<std::string> words;
+        std::string cur;
+        for (unsigned char c : text) {
+            const bool is_word = c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                 (c >= '0' && c <= '9');
+            if (is_word) {
+                cur += (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
+            } else if (!cur.empty()) {
+                if (cur.size() >= 3) words.push_back(std::move(cur));
+                cur.clear();
+            }
+        }
+        if (cur.size() >= 3) words.push_back(std::move(cur));
+        return words;
+    }
+
+    static std::vector<uint32_t> extract_char3(std::string_view text) {
+        std::string norm;
+        norm.reserve(text.size());
+        for (unsigned char c : text) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            norm += (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
+        }
+        std::vector<uint32_t> grams;
+        if (norm.size() < 3) return grams;
+        grams.reserve(norm.size() - 2);
+        for (size_t i = 0; i + 2 < norm.size(); ++i) {
+            grams.push_back((static_cast<uint32_t>(static_cast<unsigned char>(norm[i])) << 16) |
+                            (static_cast<uint32_t>(static_cast<unsigned char>(norm[i + 1])) << 8) |
+                            static_cast<uint32_t>(static_cast<unsigned char>(norm[i + 2])));
+        }
+        std::sort(grams.begin(), grams.end());
+        grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
+        return grams;
+    }
+
+    static double char3_sim(const std::vector<uint32_t> & a, const std::vector<uint32_t> & b) {
+        if (a.empty() || b.empty()) return 0.0;
+        size_t i = 0, j = 0, inter = 0;
+        while (i < a.size() && j < b.size()) {
+            if (a[i] == b[j]) { ++inter; ++i; ++j; }
+            else if (a[i] < b[j]) ++i;
+            else ++j;
+        }
+        if (inter == 0) return 0.0;
+        const double jaccard = static_cast<double>(inter) / static_cast<double>(a.size() + b.size() - inter);
+        const double cosine = static_cast<double>(inter) /
+                              std::sqrt(static_cast<double>(a.size()) * static_cast<double>(b.size()));
+        return 0.5 * (jaccard + cosine);
+    }
+
+    static std::vector<ScoredCandidate> score(std::string_view query_text,
+                                              const std::vector<Candidate> & candidates,
+                                              const std::vector<float> & query_dense = {}) {
+        const size_t n = candidates.size();
+        std::vector<ScoredCandidate> out(n);
+        if (n == 0) return out;
+        const auto q_words = tokenize_words(query_text);
+        std::unordered_map<std::string, size_t> q_index;
+        for (const auto & w : q_words) q_index.try_emplace(w, q_index.size());
+        const size_t num_q = q_index.size();
+        const auto q_grams = extract_char3(query_text);
+
+        std::vector<std::vector<int>> tfs(n, std::vector<int>(num_q, 0));
+        std::vector<int> dfs(num_q, 0);
+        std::vector<int> doc_lens(n, 0);
+        double total_dl = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            out[i].id = candidates[i].id;
+            out[i].token_cost = std::max(1, candidates[i].token_cost);
+            const auto words = tokenize_words(candidates[i].text);
+            doc_lens[i] = std::max(1, static_cast<int>(words.size()));
+            total_dl += static_cast<double>(doc_lens[i]);
+            for (const auto & w : words) {
+                const auto it = q_index.find(w);
+                if (it != q_index.end()) {
+                    if (tfs[i][it->second] == 0) ++dfs[it->second];
+                    ++tfs[i][it->second];
+                }
+            }
+            out[i].char3 = char3_sim(q_grams, extract_char3(candidates[i].text));
+            if (!query_dense.empty() && candidates[i].dense_embedding.size() == query_dense.size()) {
+                const double dot = static_cast<double>(
+                    dot_8acc(query_dense.data(), candidates[i].dense_embedding.data(), query_dense.size()));
+                const double n1 = std::sqrt(sum_squares_8acc(query_dense.data(), query_dense.size()));
+                const double n2 = std::sqrt(sum_squares_8acc(candidates[i].dense_embedding.data(),
+                                                             candidates[i].dense_embedding.size()));
+                if (n1 > 1e-12 && n2 > 1e-12) {
+                    out[i].dense = std::max(0.0, dot / (n1 * n2));
+                }
+            }
+        }
+        constexpr double k1 = 1.2;
+        constexpr double b = 0.75;
+        const double avgdl = std::max(1.0, total_dl / static_cast<double>(n));
+        for (size_t i = 0; i < n; ++i) {
+            double bm25 = 0.0;
+            for (size_t t = 0; t < num_q; ++t) {
+                if (tfs[i][t] <= 0) continue;
+                const double idf = std::log(1.0 + (static_cast<double>(n) - dfs[t] + 0.5) / (dfs[t] + 0.5));
+                bm25 += idf * (tfs[i][t] * (k1 + 1.0)) /
+                        (tfs[i][t] + k1 * (1.0 - b + b * (static_cast<double>(doc_lens[i]) / avgdl)));
+            }
+            out[i].bm25 = bm25;
+        }
+        constexpr double k_rrf = 60.0;
+        std::vector<size_t> order(n);
+        const auto add_rrf = [&](const auto & fn) {
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](size_t l, size_t r) { return fn(out[l]) > fn(out[r]); });
+            for (size_t rank = 0; rank < n; ++rank) {
+                if (fn(out[order[rank]]) <= 0.0) break;
+                out[order[rank]].rrf += 1.0 / (k_rrf + static_cast<double>(rank + 1));
+            }
+        };
+        add_rrf([](const ScoredCandidate & c) { return c.bm25; });
+        add_rrf([](const ScoredCandidate & c) { return c.char3; });
+        add_rrf([](const ScoredCandidate & c) { return c.dense; });
+        for (auto & c : out) {
+            c.hybrid_utility = 0.65 * c.bm25 + 3.0 * c.char3 + 2.0 * c.dense + 12.0 * c.rrf;
+        }
+        return out;
+    }
+
+    // Khuller-Moss-Naor budgeted selection: compares greedy-by-density vs best-single-item.
+    static std::vector<int> select_kmn_budgeted(const std::vector<ScoredCandidate> & scored,
+                                                int token_budget,
+                                                int max_items = 3) {
+        if (token_budget <= 0 || max_items <= 0 || scored.empty()) return {};
+        // Pass A: greedy by utility / token_cost
+        std::vector<int> greedy_ids;
+        std::vector<bool> used(scored.size(), false);
+        int rem = token_budget;
+        double greedy_total = 0.0;
+        for (int slot = 0; slot < max_items; ++slot) {
+            size_t best_idx = scored.size();
+            double best_density = 0.0;
+            double best_val = 0.0;
+            for (size_t i = 0; i < scored.size(); ++i) {
+                if (used[i] || scored[i].token_cost > rem || scored[i].hybrid_utility <= 0.0) continue;
+                const double dens = scored[i].hybrid_utility / static_cast<double>(scored[i].token_cost);
+                if (dens > best_density + 1e-12 ||
+                    (std::abs(dens - best_density) <= 1e-12 && scored[i].hybrid_utility > best_val)) {
+                    best_density = dens;
+                    best_val = scored[i].hybrid_utility;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == scored.size()) break;
+            used[best_idx] = true;
+            rem -= scored[best_idx].token_cost;
+            greedy_total += best_val;
+            greedy_ids.push_back(scored[best_idx].id);
+        }
+        // Pass B: best single feasible item
+        size_t best_single = scored.size();
+        double best_single_val = 0.0;
+        for (size_t i = 0; i < scored.size(); ++i) {
+            if (scored[i].token_cost <= token_budget && scored[i].hybrid_utility > best_single_val) {
+                best_single_val = scored[i].hybrid_utility;
+                best_single = i;
+            }
+        }
+        if (best_single != scored.size() && best_single_val > greedy_total + 1e-12) {
+            return {scored[best_single].id};
+        }
+        return greedy_ids;
+    }
+};
+
+#ifndef PHOTON_HIERGEN_ALGO_ONLY
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -217,6 +1108,49 @@ public:
                 mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
         }
         return states;
+    }
+
+    // Opt-in EAGLE-style chained residual draft step:
+    //   h_{t+k} = h_{t+k-1} + f_k(h_{t+k-1}, e(\hat{x}_{t+k-1}))
+    std::vector<float> predict_mtp_eagle_step(const std::vector<float> & prev_hidden,
+                                              const std::vector<float> & prev_token_emb,
+                                              int step_idx) const {
+        require(has_mtp() && step_idx >= 0 && step_idx < mtp_steps,
+                "invalid EAGLE MTP step index");
+        return eagle_residual_step(prev_hidden, prev_token_emb, mtp_down, mtp_up, mtp_rank, step_idx);
+    }
+
+    // Opt-in EAGLE-style multi-step chained draft rollout using a caller-supplied
+    // token projection/sampling callback (compatible with FrSpecShortlist).
+    std::pair<std::vector<std::vector<float>>, std::vector<llama_token>> predict_mtp_eagle_chain(
+            const std::vector<float> & root_hidden,
+            llama_token root_token,
+            Weights & weights,
+            int steps,
+            const std::function<llama_token(const std::vector<float> &)> & draft_next_token) const {
+        require(has_mtp() && steps > 0 && steps <= mtp_steps, "invalid EAGLE chain step count");
+        std::vector<std::vector<float>> chain_hiddens;
+        std::vector<llama_token> chain_tokens;
+        chain_hiddens.reserve(static_cast<size_t>(steps));
+        chain_tokens.reserve(static_cast<size_t>(steps));
+        std::vector<float> cur_hidden = root_hidden;
+        llama_token cur_tok = root_token;
+        for (int s = 0; s < steps; ++s) {
+            cur_hidden = predict_mtp_eagle_step(cur_hidden, weights.normalized_embedding(cur_tok), s);
+            cur_tok = draft_next_token(cur_hidden);
+            chain_hiddens.push_back(cur_hidden);
+            chain_tokens.push_back(cur_tok);
+        }
+        return {std::move(chain_hiddens), std::move(chain_tokens)};
+    }
+
+    // Opt-in multi-slot P-query coarse readout over accumulated coarse chunk latents.
+    std::vector<std::vector<float>> readout_coarse_multislot(
+            const std::vector<std::vector<float>> & coarse_latents,
+            int num_queries = 0) const {
+        const int p = num_queries > 0 ? num_queries : prefix;
+        MultiSlotCoarseReadout reader(p, width, scale > 0.0f ? scale : 1.0f);
+        return reader.readout(coarse_latents);
     }
 
     int chunk = 0;
@@ -990,3 +1924,5 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     return result;
 }
+
+#endif // PHOTON_HIERGEN_ALGO_ONLY
