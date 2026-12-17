@@ -1,6 +1,7 @@
 #include "gguf.h"
 #include "ggml-backend.h"
 #include "llama.h"
+#include "photon_grammar_fsm.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -877,6 +878,27 @@ public:
                 logits[allowed[i]] = scores[i];
             }
         }
+        if (sampler) {
+            return llama_sampler_sample(sampler, ctx.get(), output_index);
+        }
+        const auto * best = std::max_element(logits, logits + vocabulary);
+        require(std::isfinite(*best), "model returned a non-finite logit");
+        return static_cast<llama_token>(best - logits);
+    }
+
+    llama_token sample_masked(llama_sampler * sampler, int vocabulary,
+                              const CompiledBitmaskFSM & fsm,
+                              const FSMStateSnapshot & state,
+                              std::vector<uint64_t> & mask_scratch,
+                              int output_index = -1) {
+        const int32_t forced = fsm.forced_token(state);
+        if (forced >= 0 && forced < vocabulary) {
+            return static_cast<llama_token>(forced);
+        }
+        float * logits = llama_get_logits_ith(ctx.get(), output_index);
+        require(logits != nullptr, "runtime did not return logits");
+        const uint64_t * mask = fsm.active_bitmask(state, mask_scratch);
+        apply_bitmask_avx512(logits, mask, std::min(vocabulary, fsm.vocab_size()));
         if (sampler) {
             return llama_sampler_sample(sampler, ctx.get(), output_index);
         }

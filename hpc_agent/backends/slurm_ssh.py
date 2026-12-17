@@ -5,12 +5,13 @@ Dry-run mode writes a local sbatch script and returns DRY_RUN without connecting
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
 import shlex
 import subprocess
-import time
+import uuid
 from pathlib import Path, PurePosixPath
 
 from hpc_agent.backends.base import Backend, JobHandle, JobResult, JobSpec, JobState
@@ -28,6 +29,7 @@ class SlurmSSHBackend(Backend):
         self.staging.mkdir(parents=True, exist_ok=True)
         self._local: dict[str, JobHandle] = {}
         self._missing_status: dict[str, int] = {}
+        self._submit_seq = itertools.count(1)
 
     def _ssh_base(self) -> list[str]:
         if not self.ssh.host or not self.ssh.user:
@@ -77,13 +79,20 @@ class SlurmSSHBackend(Backend):
             lines.append("exit 2")
         return "\n".join(lines) + "\n"
 
+    def _unique_job_slug(self, name: str) -> str:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "job"
+        seq = next(self._submit_seq)
+        token = uuid.uuid4().hex[:8]
+        return f"{safe}-{seq:04d}-{token}"
+
     def submit(self, spec: JobSpec) -> JobHandle:
         script = self.render_sbatch(spec)
-        local = self.staging / f"{spec.name}-{int(time.time())}.sbatch"
+        slug = self._unique_job_slug(spec.name)
+        local = self.staging / f"{slug}.sbatch"
         local.write_text(script, encoding="utf-8")
         if self.dry_run:
             handle = JobHandle(
-                job_id=f"dry-{local.stem}",
+                job_id=f"dry-{slug}",
                 spec=spec,
                 state=JobState.DRY_RUN,
                 remote_path=str(local),
@@ -91,7 +100,7 @@ class SlurmSSHBackend(Backend):
             self._local[handle.job_id] = handle
             return handle
 
-        remote_dir = self.ssh.remote_workdir.rstrip("/") + f"/{spec.name}"
+        remote_dir = self.ssh.remote_workdir.rstrip("/") + f"/{slug}"
         self._run_ssh(f"mkdir -p {shlex.quote(remote_dir)}")
         scp = ["scp", "-P", str(self.ssh.port)]
         if self.ssh.identity_file:

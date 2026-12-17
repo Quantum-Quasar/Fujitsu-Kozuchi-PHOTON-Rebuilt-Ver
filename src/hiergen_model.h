@@ -607,7 +607,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false, const CompiledBitmaskFSM * grammar = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -744,6 +744,10 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int mtp_drafted = 0;
     int mtp_accepted = 0;
     int mtp_verify_batches = 0;
+    int gasd_forced_tokens = 0;
+    int gasd_pruned_steps = 0;
+    FSMStateSnapshot grammar_state = grammar ? grammar->snapshot() : FSMStateSnapshot{};
+    std::vector<uint64_t> grammar_scratch;
     auto sampled_first = started, sampled_last = started;
     if (!use_mtp) {
         for (int i = 0; i < budget; ++i) {
@@ -757,6 +761,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 const double mass = std::accumulate(logits.begin(), logits.end(), 0.0,
                     [peak](double sum, float logit) { return sum + std::exp(double(logit) - peak); });
                 teacher_nll += peak + std::log(mass) - logits[token];
+            } else if (grammar != nullptr && !response.active()) {
+                if (grammar->forced_token(grammar_state) >= 0) {
+                    ++gasd_forced_tokens;
+                }
+                token = local.sample_masked(sampler, vocabulary, *grammar, grammar_state, grammar_scratch);
+                grammar->advance_snapshot(grammar_state, static_cast<int32_t>(token));
             } else {
                 token = response.sample(local, sampler, vocabulary);
             }
@@ -765,7 +775,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 sampled_first = sampled_last;
             }
             tokens.push_back(token);
-            if (!teacher && (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens)))) {
+            if (!teacher && (boundary.ends(vocab, token, in_text) ||
+                             (grammar != nullptr && grammar->is_terminal(grammar_state)) ||
+                             (observe && !observe(tokens)))) {
                 stopped = true;
                 break;
             }
@@ -797,6 +809,26 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const auto sample_next = [&]() -> llama_token {
             if (response.active()) {
                 return response.sample(local, sampler, vocabulary);
+            }
+            if (grammar != nullptr) {
+                const int32_t forced = grammar->forced_token(grammar_state);
+                if (forced >= 0 && forced < vocabulary) {
+                    ++gasd_forced_tokens;
+                    grammar->advance_snapshot(grammar_state, forced);
+                    return static_cast<llama_token>(forced);
+                }
+                llama_token tok = LLAMA_TOKEN_NULL;
+                if (stochastic) {
+                    auto row = local.logits(vocabulary);
+                    const uint64_t * mask = grammar->active_bitmask(grammar_state, grammar_scratch);
+                    apply_bitmask_avx512(row.data(), mask, std::min(vocabulary, grammar->vocab_size()));
+                    const auto p = softmax_top_p(row, sampling.temperature, sampling.top_p);
+                    tok = sample_categorical(p, rng);
+                } else {
+                    tok = local.sample_masked(nullptr, vocabulary, *grammar, grammar_state, grammar_scratch);
+                }
+                grammar->advance_snapshot(grammar_state, static_cast<int32_t>(tok));
+                return tok;
             }
             if (stochastic) {
                 const auto p = softmax_top_p(local.logits(vocabulary), sampling.temperature, sampling.top_p);
@@ -860,9 +892,13 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 continue;
             }
 
+            if (grammar != nullptr && grammar->is_terminal(grammar_state)) {
+                stopped = true;
+                break;
+            }
             const auto draft_hiddens = hierarchy.predict_mtp(
                 pending_hidden, weights.normalized_embedding(token), k);
-            const auto draft_logits = weights.project_logits(draft_hiddens, k, vocabulary, threads);
+            auto draft_logits = weights.project_logits(draft_hiddens, k, vocabulary, threads);
             std::vector<llama_token> verify_tokens;
             verify_tokens.reserve(static_cast<size_t>(k) + 1);
             verify_tokens.push_back(token);
@@ -870,31 +906,81 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             if (stochastic) {
                 draft_probs.reserve(k);
             }
-            for (int j = 0; j < k; ++j) {
+            GASDDraftResult gasd_draft;
+            int k_eff = k;
+            if (grammar != nullptr) {
                 if (stochastic) {
-                    auto q = softmax_top_p(draft_logits[j], sampling.temperature, sampling.top_p);
-                    verify_tokens.push_back(sample_categorical(q, rng));
-                    draft_probs.push_back(std::move(q));
-                } else {
-                    verify_tokens.push_back(greedy_argmax(draft_logits[j]));
+                    draft_probs.resize(k);
+                }
+                gasd_draft = gasd_draft_and_prune(
+                    *grammar, grammar_state, draft_logits,
+                    [&](const std::vector<float> & masked_row, int32_t step_idx) -> int32_t {
+                        if (stochastic) {
+                            auto q = softmax_top_p(masked_row, sampling.temperature, sampling.top_p);
+                            const llama_token tok = sample_categorical(q, rng);
+                            draft_probs[static_cast<size_t>(step_idx)] = std::move(q);
+                            return static_cast<int32_t>(tok);
+                        }
+                        return static_cast<int32_t>(greedy_argmax(masked_row));
+                    });
+                gasd_forced_tokens += gasd_draft.forced_count;
+                gasd_pruned_steps += gasd_draft.pruned_count;
+                k_eff = static_cast<int>(gasd_draft.tokens.size());
+                for (int j = 0; j < k_eff; ++j) {
+                    verify_tokens.push_back(static_cast<llama_token>(gasd_draft.tokens[static_cast<size_t>(j)]));
+                }
+            } else {
+                for (int j = 0; j < k; ++j) {
+                    if (stochastic) {
+                        auto q = softmax_top_p(draft_logits[j], sampling.temperature, sampling.top_p);
+                        verify_tokens.push_back(sample_categorical(q, rng));
+                        draft_probs.push_back(std::move(q));
+                    } else {
+                        verify_tokens.push_back(greedy_argmax(draft_logits[j]));
+                    }
                 }
             }
 
             const llama_pos pos_before = local.position;
-            const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
+            auto target_logits = local.verify_batch(verify_tokens.data(), k_eff + 1, vocabulary);
             local_peak = std::max(local_peak, static_cast<int>(local.position));
             ++mtp_verify_batches;
-            mtp_drafted += k;
+            mtp_drafted += k_eff;
 
             int accepted = 0;
             bool rejected = false;
             llama_token next_token = LLAMA_TOKEN_NULL;
-            int next_hidden_index = k;
-            for (int j = 0; j < k; ++j) {
+            int next_hidden_index = k_eff;
+            for (int j = 0; j < k_eff; ++j) {
                 const llama_token draft_tok = verify_tokens[j + 1];
                 llama_token verified_tok = LLAMA_TOKEN_NULL;
                 bool match = false;
-                if (stochastic) {
+                if (grammar != nullptr) {
+                    const auto vstep = gasd_verify_step(
+                        *grammar,
+                        gasd_draft.pre_states[static_cast<size_t>(j)],
+                        static_cast<int32_t>(draft_tok),
+                        gasd_draft.was_forced[static_cast<size_t>(j)] != 0,
+                        target_logits[static_cast<size_t>(j)],
+                        grammar_scratch,
+                        [&](const std::vector<float> & masked_target, int32_t dtok) -> std::pair<int32_t, bool> {
+                            if (stochastic) {
+                                const auto p = softmax_top_p(masked_target, sampling.temperature, sampling.top_p);
+                                const auto & q = draft_probs[static_cast<size_t>(j)];
+                                const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                                if (q[static_cast<size_t>(dtok)] > 0.0 &&
+                                    u * q[static_cast<size_t>(dtok)] <= p[static_cast<size_t>(dtok)]) {
+                                    return {dtok, true};
+                                }
+                                return {static_cast<int32_t>(sample_residual(p, q, rng)), false};
+                            }
+                            const llama_token best = greedy_argmax(masked_target);
+                            return {static_cast<int32_t>(best), static_cast<int32_t>(best) == dtok};
+                        });
+                    verified_tok = static_cast<llama_token>(vstep.verified_token);
+                    match = vstep.accepted;
+                    grammar_state = vstep.next_state;
+                } else if (stochastic) {
                     const auto p = softmax_top_p(target_logits[j], sampling.temperature, sampling.top_p);
                     const auto & q = draft_probs[j];
                     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
@@ -915,7 +1001,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     ++accepted;
                     ++mtp_accepted;
                 }
-                if (boundary.ends(vocab, verified_tok, in_text) || (observe && !observe(tokens))) {
+                if (boundary.ends(vocab, verified_tok, in_text) ||
+                    (grammar != nullptr && grammar->is_terminal(grammar_state)) ||
+                    (observe && !observe(tokens))) {
                     stopped = true;
                     break;
                 }
@@ -946,19 +1034,38 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 }
                 token = next_token;
             } else {
-                if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[k], sampling.temperature, sampling.top_p);
+                if (grammar != nullptr) {
+                    const int32_t forced = grammar->forced_token(grammar_state);
+                    if (forced >= 0 && forced < vocabulary) {
+                        ++gasd_forced_tokens;
+                        next_token = static_cast<llama_token>(forced);
+                    } else {
+                        const uint64_t * mask = grammar->active_bitmask(grammar_state, grammar_scratch);
+                        apply_bitmask_avx512(target_logits[k_eff].data(), mask,
+                                             std::min(vocabulary, grammar->vocab_size()));
+                        if (stochastic) {
+                            const auto p = softmax_top_p(target_logits[k_eff], sampling.temperature, sampling.top_p);
+                            next_token = sample_categorical(p, rng);
+                        } else {
+                            next_token = greedy_argmax(target_logits[k_eff]);
+                        }
+                    }
+                    grammar->advance_snapshot(grammar_state, static_cast<int32_t>(next_token));
+                } else if (stochastic) {
+                    const auto p = softmax_top_p(target_logits[k_eff], sampling.temperature, sampling.top_p);
                     next_token = sample_categorical(p, rng);
                 } else {
-                    next_token = greedy_argmax(target_logits[k]);
+                    next_token = greedy_argmax(target_logits[k_eff]);
                 }
                 sampled_last = Clock::now();
                 tokens.push_back(next_token);
-                if (boundary.ends(vocab, next_token, in_text) || (observe && !observe(tokens))) {
+                if (boundary.ends(vocab, next_token, in_text) ||
+                    (grammar != nullptr && grammar->is_terminal(grammar_state)) ||
+                    (observe && !observe(tokens))) {
                     stopped = true;
                     break;
                 }
-                pending_hidden = local.hidden(k);
+                pending_hidden = local.hidden(k_eff);
                 token = next_token;
             }
         }
@@ -977,6 +1084,10 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["mtp_drafted"] = mtp_drafted;
         result["mtp_accepted"] = mtp_accepted;
         result["mtp_verify_batches"] = mtp_verify_batches;
+    }
+    if (grammar != nullptr) {
+        result["gasd_forced_tokens"] = gasd_forced_tokens;
+        result["gasd_pruned_steps"] = gasd_pruned_steps;
     }
     if (rendered.end > rendered.begin)
         result["rendered_user_span_tokens"] = rendered.end - rendered.begin;
