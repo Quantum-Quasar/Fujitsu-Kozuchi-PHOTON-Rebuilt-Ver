@@ -95,6 +95,29 @@ public:
             mtp_down = read("photon.mtp_down", 2 * width, mtp_rank);
             mtp_up = read("photon.mtp_up", mtp_rank, mtp_steps * width);
         }
+        early_layers = static_cast<int>(optional_uint_value("photon.early_layers", 0));
+        chunk_slots = static_cast<int>(optional_uint_value("photon.chunk_slots", 1));
+        perceiver_dim = static_cast<int>(optional_uint_value("photon.perceiver_dim", 0));
+        require(early_layers >= 0 && early_layers <= 64, "invalid learned PHOTON early_layers count");
+        require(chunk_slots >= 1 && chunk_slots <= 16, "invalid learned PHOTON chunk_slots count");
+        require(perceiver_dim >= 0 && perceiver_dim <= 2048, "invalid learned PHOTON perceiver_dim");
+        if (description.contains("early_layers")) {
+            require(description.at("early_layers") == early_layers,
+                    "learned PHOTON early_layers metadata does not match the manifest");
+        }
+        if (description.contains("chunk_slots")) {
+            require(description.at("chunk_slots") == chunk_slots,
+                    "learned PHOTON chunk_slots metadata does not match the manifest");
+        }
+        if (chunk_slots > 1) {
+            if (perceiver_dim == 0) perceiver_dim = rank;
+            require(perceiver_dim >= 1 && perceiver_dim <= 2048,
+                    "invalid learned PHOTON perceiver dimension");
+            perceiver_q = read("photon.perceiver_q", perceiver_dim, chunk_slots);
+            perceiver_k = read("photon.perceiver_k", width, perceiver_dim);
+            perceiver_v = read("photon.perceiver_v", width, perceiver_dim);
+            perceiver_o = read("photon.perceiver_o", perceiver_dim, width);
+        }
         scale = read("photon.embedding_rms", 1).front();
         require(scale > 0 &&
                     std::abs(std::accumulate(chunk_weights.begin(), chunk_weights.end(), 0.0) - 1.0) < 1e-4 &&
@@ -112,15 +135,80 @@ public:
                             any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
     }
 
-    std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
-        require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
+    std::vector<std::vector<float>> summarize_states(const float * hidden_rows, int count) const {
+        require(hidden_rows != nullptr && count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
+        if (chunk_slots > 1) {
+            // Perceiver P-slot cross-attention bottleneck over contextualized chunk states.
+            std::vector<float> norm_rows(static_cast<size_t>(count) * width);
+            for (int i = 0; i < count; ++i) {
+                const float * src = hidden_rows + static_cast<size_t>(i) * width;
+                double sq = 0.0;
+                for (int j = 0; j < width; ++j) {
+                    sq += static_cast<double>(src[j]) * src[j];
+                }
+                const float inv_rms = 1.0f / std::max(static_cast<float>(std::sqrt(sq / width)), 1.0e-6f);
+                float * dst = norm_rows.data() + static_cast<size_t>(i) * width;
+                for (int j = 0; j < width; ++j) {
+                    dst[j] = src[j] * inv_rms;
+                }
+            }
+            std::vector<float> keys(static_cast<size_t>(count) * perceiver_dim);
+            std::vector<float> vals(static_cast<size_t>(count) * perceiver_dim);
+            for (int i = 0; i < count; ++i) {
+                const float * row = norm_rows.data() + static_cast<size_t>(i) * width;
+                float * krow = keys.data() + static_cast<size_t>(i) * perceiver_dim;
+                float * vrow = vals.data() + static_cast<size_t>(i) * perceiver_dim;
+                for (int d = 0; d < perceiver_dim; ++d) {
+                    const float * kw = perceiver_k.data() + static_cast<size_t>(d) * width;
+                    const float * vw = perceiver_v.data() + static_cast<size_t>(d) * width;
+                    krow[d] = std::inner_product(row, row + width, kw, 0.0f);
+                    vrow[d] = std::inner_product(row, row + width, vw, 0.0f);
+                }
+            }
+            const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(perceiver_dim));
+            std::vector<std::vector<float>> slots(chunk_slots);
+            std::vector<float> logits(count), attn(count), ctx(perceiver_dim);
+            for (int p = 0; p < chunk_slots; ++p) {
+                const float * q = perceiver_q.data() + static_cast<size_t>(p) * perceiver_dim;
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int i = 0; i < count; ++i) {
+                    const float * krow = keys.data() + static_cast<size_t>(i) * perceiver_dim;
+                    logits[i] = std::inner_product(q, q + perceiver_dim, krow, 0.0f) * inv_sqrt_d;
+                    maximum = std::max(maximum, logits[i]);
+                }
+                float sum = 0.0f;
+                for (int i = 0; i < count; ++i) {
+                    attn[i] = std::exp(logits[i] - maximum);
+                    sum += attn[i];
+                }
+                const float inv_sum = 1.0f / std::max(sum, 1.0e-20f);
+                std::fill(ctx.begin(), ctx.end(), 0.0f);
+                std::vector<float> slot_mean(width, 0.0f);
+                for (int i = 0; i < count; ++i) {
+                    const float w = attn[i] * inv_sum;
+                    const float * vrow = vals.data() + static_cast<size_t>(i) * perceiver_dim;
+                    for (int d = 0; d < perceiver_dim; ++d) {
+                        ctx[d] += vrow[d] * w;
+                    }
+                    const float * row = norm_rows.data() + static_cast<size_t>(i) * width;
+                    for (int j = 0; j < width; ++j) {
+                        slot_mean[j] += row[j] * w;
+                    }
+                }
+                const auto delta = multiply(perceiver_o, ctx);
+                for (int j = 0; j < width; ++j) {
+                    slot_mean[j] += delta[j];
+                }
+                slots[p] = normalize(std::move(slot_mean), scale);
+            }
+            return slots;
+        }
+
         const int pad = chunk - count;
         const int group_size = chunk / groups;
         std::vector<float> pooled(static_cast<size_t>(groups) * width, 0.0f);
-        std::vector<float> flat_rows(static_cast<size_t>(count) * width);
         for (int i = 0; i < count; ++i) {
-            float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-            weights.normalized_embedding_into(tokens[i], row);
+            const float * row = hidden_rows + static_cast<size_t>(i) * width;
             float * group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
             for (int j = 0; j < width; ++j) {
                 group[j] += row[j] / group_size;
@@ -134,7 +222,7 @@ public:
             const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
             float maximum = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < count; ++i) {
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+                const float * row = hidden_rows + static_cast<size_t>(i) * width;
                 const float dot = sal ? std::inner_product(sal, sal + width, row, 0.0f) : 0.0f;
                 logits[i] = log_chunk_weights[pad + i] + dot / salience_scale;
                 maximum = std::max(maximum, logits[i]);
@@ -143,7 +231,7 @@ public:
             for (int i = 0; i < count; ++i) {
                 const float weight = std::exp(logits[i] - maximum);
                 sum += weight;
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+                const float * row = hidden_rows + static_cast<size_t>(i) * width;
                 for (int j = h * slice; j < (h + 1) * slice; ++j) {
                     mean[j] += row[j] * weight;
                 }
@@ -162,7 +250,20 @@ public:
         for (int i = 0; i < width; ++i) {
             mean[i] += delta[i];
         }
-        return normalize(std::move(mean), scale);
+        return {normalize(std::move(mean), scale)};
+    }
+
+    std::vector<std::vector<float>> summarize_multi(Weights & weights, const llama_token * tokens, int count) const {
+        require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
+        std::vector<float> flat_rows(static_cast<size_t>(count) * width);
+        for (int i = 0; i < count; ++i) {
+            weights.normalized_embedding_into(tokens[i], flat_rows.data() + static_cast<size_t>(i) * width);
+        }
+        return summarize_states(flat_rows.data(), count);
+    }
+
+    std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
+        return summarize_multi(weights, tokens, count).front();
     }
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
@@ -227,6 +328,9 @@ public:
     int active_turn_tokens = 0;
     int mtp_steps = 0;
     int mtp_rank = 0;
+    int early_layers = 0;
+    int chunk_slots = 1;
+    int perceiver_dim = 0;
 
 private:
     static float silu(float x) {
@@ -261,6 +365,7 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    std::vector<float> perceiver_q, perceiver_k, perceiver_v, perceiver_o;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
@@ -627,8 +732,21 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int transition_tail = complete == 0 && tail + budget >= chunk ? hierarchy.prompt_tail : 0;
     const int rolling_tail = tools.empty() ? hierarchy.prompt_tail : 0;
     // Both sessions request only the last output row, including during batched prefill.
-    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk),
+    const int slots_per_chunk = std::max(1, hierarchy.chunk_slots);
+    const int coarse_chunks = std::max(1, complete + (tail + budget + transition_tail) / chunk);
+    Session coarse(model, coarse_chunks * slots_per_chunk,
                    threads, true, 1, 0, compact_kv);
+    std::unique_ptr<EarlyLayerSession> early_encoder;
+    if (hierarchy.early_layers > 0) {
+        early_encoder = std::make_unique<EarlyLayerSession>(model, chunk, hierarchy.early_layers, threads, compact_kv);
+    }
+    const auto encode_chunk_slots = [&](const llama_token * chunk_tokens, int count) -> std::vector<std::vector<float>> {
+        if (early_encoder) {
+            const auto states = early_encoder->encode_chunk(chunk_tokens, count);
+            return hierarchy.summarize_states(states.data(), count);
+        }
+        return hierarchy.summarize_multi(weights, chunk_tokens, count);
+    };
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
@@ -654,6 +772,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
     int cached_tools_len = 0;
+    int last_search_end = -1;
+    uint64_t last_gen_tail_hash = 0;
+    std::vector<llama_token> last_recovered;
     const auto apply_parent = [&](bool rollover) {
         // Preserve static tools KV prefix across chunk rollovers instead of wiping & re-prefilling.
         if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
@@ -701,7 +822,13 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             local.append(prompt.data() + user_hdr_begin, hdr_stop - user_hdr_begin);
         }
         const int search_end = std::min(archived, instruction_start);
-        const auto recovered = recall.retrieve_records(search_end);
+        const uint64_t gen_tail_hash = recall.generation_tail_hash();
+        if (search_end != last_search_end || gen_tail_hash != last_gen_tail_hash) {
+            last_recovered = recall.retrieve_records(search_end);
+            last_search_end = search_end;
+            last_gen_tail_hash = gen_tail_hash;
+        }
+        const auto & recovered = last_recovered;
         if (!recovered.empty()) {
             local.append(recovered.data(), recovered.size());
         }
@@ -717,9 +844,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     constexpr int prefill_batch = 128;
     for (int offset = 0, i = 0; offset < archive; ++i) {
         const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
+        auto chunk_latents = encode_chunk_slots(prompt.data() + offset, count);
+        for (auto & slot : chunk_latents) {
+            latents.push_back(std::move(slot));
+        }
         offset += count;
-        if (i + 1 == complete || latents.size() == prefill_batch) {
+        if (i + 1 == complete || static_cast<int>(latents.size()) >= prefill_batch) {
             coarse.prefill_latents(latents, i + 1 == complete);
             latents.clear();
         }
@@ -777,9 +907,15 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                auto rolled_latents = encode_chunk_slots(current.data(), consumed);
+                if (rolled_latents.size() == 1) {
+                    coarse.step(rolled_latents.front());
+                } else {
+                    coarse.prefill_latents(rolled_latents, true);
+                }
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
+                recall.set_generation_tail(tokens);
                 apply_parent(true);
                 if (!current.empty()) {
                     local.append(current.data(), static_cast<int>(current.size()));
@@ -823,10 +959,16 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                auto rolled_latents = encode_chunk_slots(current.data(), consumed);
+                if (rolled_latents.size() == 1) {
+                    coarse.step(rolled_latents.front());
+                } else {
+                    coarse.prefill_latents(rolled_latents, true);
+                }
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
+                recall.set_generation_tail(tokens);
                 apply_parent(true);
                 if (!current.empty()) {
                     local.append(current.data(), static_cast<int>(current.size()));

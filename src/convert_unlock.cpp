@@ -49,6 +49,16 @@ static unsigned lowest_bit(uint32_t value) {
 #endif
 }
 
+static unsigned lowest_bit(uint64_t value) {
+#ifdef _MSC_VER
+    unsigned long index;
+    _BitScanForward64(&index, value);
+    return static_cast<unsigned>(index);
+#else
+    return static_cast<unsigned>(__builtin_ctzll(value));
+#endif
+}
+
 // Set by --device gpu: the GPU may be any backend's (CUDA first), not CUDA's alone.
 static bool any_gpu = false;
 
@@ -885,6 +895,24 @@ public:
         return static_cast<llama_token>(best - logits);
     }
 
+    void append_early_abort(const llama_token * tokens, int count, bool & aborted_ok) {
+        if (count <= 0) {
+            return;
+        }
+        for (int start = 0; start < count; start += batch_size) {
+            llama_batch_ext_clear(batch.get());
+            const int length = std::min(batch_size, count - start);
+            for (int i = 0; i < length; ++i) {
+                attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
+            }
+            aborted_ok = false;
+            require(llama_batch_ext_set_output_logits(batch.get(), length - 1, true),
+                    "could not mark early-layer output");
+            const int32_t rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            require(rc == 0 || aborted_ok, "early-layer evaluation failed");
+        }
+    }
+
     llama_pos position = 0;
     bool fast_prefill = false;
 
@@ -938,6 +966,76 @@ private:
     bool use_projected_hidden = false;
     bool capture_projected_hidden = false;
     std::vector<float> projected_hidden;
+};
+
+// Zero-extra-VRAM early-layer encoder: reuses existing llama_model weights with
+// a tiny n_ctx = chunk Session and aborts graph execution immediately after
+// capturing layer l_out-(early_layers - 1) F32 hidden states.
+class EarlyLayerSession {
+public:
+    EarlyLayerSession(llama_model * model, int chunk, int early_layers, int threads, bool compact_kv = false)
+        : chunk(chunk),
+          width(llama_model_n_embd_inp(model)),
+          target_name("l_out-" + std::to_string(early_layers - 1)),
+          session(model, std::max(1, chunk), threads, false, 1, 0, compact_kv,
+                  &EarlyLayerSession::capture_layer, this) {
+        require(early_layers > 0 && early_layers <= llama_model_n_layer(model),
+                "invalid PHOTON early_layers count");
+    }
+
+    std::vector<float> encode_chunk(const llama_token * tokens, int count) {
+        require(count > 0 && count <= chunk, "invalid early-layer chunk size");
+        session.reset();
+        captured.clear();
+        captured.reserve(static_cast<size_t>(count) * width);
+        expected_count = count;
+        captured_ok = false;
+        session.append_early_abort(tokens, count, captured_ok);
+        require(captured.size() == static_cast<size_t>(count) * width,
+                "early-layer encoder did not capture expected hidden states");
+        return captured;
+    }
+
+private:
+    static bool capture_layer(ggml_tensor * tensor, bool ask, void * data) {
+        auto & self = *static_cast<EarlyLayerSession *>(data);
+        const bool selected = std::strcmp(ggml_get_name(tensor), self.target_name.c_str()) == 0 &&
+            tensor->type == GGML_TYPE_F32 &&
+            tensor->ne[0] == self.width &&
+            tensor->ne[1] > 0 && tensor->ne[1] <= self.expected_count &&
+            tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
+            tensor->nb[0] == sizeof(float);
+        if (ask) {
+            return selected;
+        }
+        if (selected) {
+            const size_t rows = static_cast<size_t>(tensor->ne[1]);
+            const size_t prev = self.captured.size();
+            self.captured.resize(prev + rows * static_cast<size_t>(self.width));
+            if (tensor->nb[1] == static_cast<size_t>(self.width) * sizeof(float)) {
+                ggml_backend_tensor_get(tensor, self.captured.data() + prev, 0,
+                                        rows * static_cast<size_t>(self.width) * sizeof(float));
+            } else {
+                for (size_t row = 0; row < rows; ++row) {
+                    ggml_backend_tensor_get(tensor,
+                                            self.captured.data() + prev + row * static_cast<size_t>(self.width),
+                                            row * tensor->nb[1],
+                                            static_cast<size_t>(self.width) * sizeof(float));
+                }
+            }
+            self.captured_ok = true;
+            return false; // Abort remaining layers L_e .. L-1.
+        }
+        return true;
+    }
+
+    int chunk = 0;
+    int width = 0;
+    int expected_count = 0;
+    bool captured_ok = false;
+    std::string target_name;
+    std::vector<float> captured;
+    Session session;
 };
 
 static float rms(const std::vector<float> & values) {
@@ -994,119 +1092,203 @@ struct RenderedUserSpan {
 
 class PromptRecall {
 public:
+    static constexpr int kMaxQueryTerms = 64;
+    static constexpr double kAnchorMultiplier = 1.8;
+
+    struct ExtractedTerm {
+        std::string key;
+        bool is_anchor = false;
+    };
+
     PromptRecall(const llama_vocab * vocab, const std::vector<llama_token> & prompt, int limit,
                  RenderedUserSpan rendered = {})
-        : vocab(vocab), prompt(prompt), limit(limit), rendered(rendered) {
-        if (limit == 0) {
+        : vocab(vocab), prompt(prompt), limit(limit), rendered(rendered) {}
+
+    // Unified O(N) ASCII/UTF-8 compound identifier and anchor extractor.
+    // Detects snake_case, camelCase/PascalCase, file paths (a/b.ext), dotted keys (a.b.c),
+    // ticket refs (INC-404), UUIDs/hex (0x7f), and numeric/version anchors (v2, 8443, 42),
+    // emitting both the exact compound anchor (is_anchor = true) and split sub-atoms
+    // (keeping 2-char atoms from compounds or containing digits).
+    static std::vector<ExtractedTerm> extract_anchors_and_parts(std::string_view text) {
+        std::vector<ExtractedTerm> out;
+        if (text.empty()) return out;
+        std::unordered_map<std::string, size_t> seen;
+        const auto emit = [&](std::string_view raw, bool is_anchor) {
+            if (raw.empty()) return;
+            std::string lowered = ascii_lower(raw);
+            auto [it, inserted] = seen.try_emplace(lowered, out.size());
+            if (inserted) {
+                out.push_back({std::move(lowered), is_anchor});
+            } else if (is_anchor) {
+                out[it->second].is_anchor = true;
+            }
+        };
+        const auto is_lower = [](unsigned char c) { return c >= 'a' && c <= 'z'; };
+        const auto is_upper = [](unsigned char c) { return c >= 'A' && c <= 'Z'; };
+        const auto is_alpha = [&](unsigned char c) { return is_lower(c) || is_upper(c); };
+        const auto is_digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+        const auto is_alnum = [&](unsigned char c) { return is_alpha(c) || is_digit(c); };
+        const auto is_hex = [&](unsigned char c) {
+            return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        };
+        const auto is_sep = [](unsigned char c) {
+            return c == '_' || c == '/' || c == '.' || c == '-';
+        };
+        const auto is_run = [&](unsigned char c) {
+            return c >= 128 || is_alnum(c) || is_sep(c);
+        };
+        const auto has_non_ascii_span = [](std::string_view sv) {
+            for (unsigned char c : sv) {
+                if (c >= 128) return true;
+            }
+            return false;
+        };
+        const auto emit_camel_parts = [&](std::string_view seg) {
+            const size_t m = seg.size();
+            size_t ca = 0;
+            bool split_any = false;
+            for (size_t cb = 1; cb < m; ++cb) {
+                const unsigned char prev = static_cast<unsigned char>(seg[cb - 1]);
+                const unsigned char cur = static_cast<unsigned char>(seg[cb]);
+                const bool lower_to_upper = is_lower(prev) && is_upper(cur);
+                const bool acronym_end = is_upper(prev) && is_upper(cur) &&
+                                         cb + 1 < m && is_lower(static_cast<unsigned char>(seg[cb + 1]));
+                if (lower_to_upper || acronym_end) {
+                    const auto part = seg.substr(ca, cb - ca);
+                    if (part.size() >= 2 || has_non_ascii_span(part)) {
+                        emit(part, false);
+                    }
+                    ca = cb;
+                    split_any = true;
+                }
+            }
+            if (split_any) {
+                const auto tail = seg.substr(ca);
+                if (tail.size() >= 2 || has_non_ascii_span(tail)) {
+                    emit(tail, false);
+                }
+            }
+        };
+
+        const size_t n = text.size();
+        size_t i = 0;
+        while (i < n) {
+            if (!is_run(static_cast<unsigned char>(text[i]))) {
+                ++i;
+                continue;
+            }
+            size_t j = i + 1;
+            while (j < n && is_run(static_cast<unsigned char>(text[j]))) {
+                ++j;
+            }
+            size_t start = i;
+            size_t stop = j;
+            i = j;
+            while (start < stop && (text[start] == '.' || text[start] == '/' || text[start] == '-')) {
+                ++start;
+            }
+            while (stop > start && (text[stop - 1] == '.' || text[stop - 1] == '/' || text[stop - 1] == '-')) {
+                --stop;
+            }
+            if (start >= stop) continue;
+
+            const std::string_view run = text.substr(start, stop - start);
+            bool has_sep = false;
+            bool has_digit = false;
+            bool has_non_ascii = false;
+            bool has_camel = false;
+            for (size_t k = 0; k < run.size(); ++k) {
+                const unsigned char c = static_cast<unsigned char>(run[k]);
+                if (is_sep(c)) has_sep = true;
+                else if (is_digit(c)) has_digit = true;
+                else if (c >= 128) has_non_ascii = true;
+                if (k > 0) {
+                    const unsigned char prev = static_cast<unsigned char>(run[k - 1]);
+                    if (is_lower(prev) && is_upper(c)) {
+                        has_camel = true;
+                    } else if (is_upper(prev) && is_upper(c) &&
+                               k + 1 < run.size() && is_lower(static_cast<unsigned char>(run[k + 1]))) {
+                        has_camel = true;
+                    }
+                }
+            }
+            bool is_hex_lit = run.size() >= 3 && run[0] == '0' && (run[1] == 'x' || run[1] == 'X');
+            if (is_hex_lit) {
+                for (size_t k = 2; k < run.size(); ++k) {
+                    if (!is_hex(static_cast<unsigned char>(run[k]))) {
+                        is_hex_lit = false;
+                        break;
+                    }
+                }
+            }
+            const bool is_compound = has_sep || has_camel || is_hex_lit;
+            const bool is_numeric_anchor = has_digit && run.size() >= 2;
+            if (is_compound || is_numeric_anchor) {
+                emit(run, true);
+                if (is_hex_lit) {
+                    const auto tail = run.substr(2);
+                    if (tail.size() >= 2) emit(tail, false);
+                } else if (has_sep) {
+                    size_t sa = 0;
+                    while (sa < run.size()) {
+                        while (sa < run.size() && is_sep(static_cast<unsigned char>(run[sa]))) ++sa;
+                        size_t sb = sa;
+                        while (sb < run.size() && !is_sep(static_cast<unsigned char>(run[sb]))) ++sb;
+                        if (sb > sa) {
+                            const auto seg = run.substr(sa, sb - sa);
+                            if (seg.size() < run.size() && (seg.size() >= 2 || has_non_ascii_span(seg))) {
+                                emit(seg, false);
+                            }
+                            emit_camel_parts(seg);
+                        }
+                        sa = sb;
+                    }
+                } else if (has_camel) {
+                    emit_camel_parts(run);
+                }
+            } else if (run.size() >= 3 || has_non_ascii) {
+                emit(run, false);
+            }
+        }
+        return out;
+    }
+
+    // Dynamic rollover recall refresh: inspect the last 64 generated tokens for novel
+    // high-IDF symbols matching archived lines.
+    void set_generation_tail(const std::vector<llama_token> & tail_tokens) {
+        if (limit == 0) return;
+        const size_t start = tail_tokens.size() > 64 ? tail_tokens.size() - 64 : 0;
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = start; i < tail_tokens.size(); ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(tail_tokens[i]));
+            h *= 1099511628211ULL;
+        }
+        h ^= static_cast<uint64_t>(tail_tokens.size() - start);
+        h *= 1099511628211ULL;
+        if (h == last_raw_tail_hash && (tail_tokens.size() - start) == gen_tail_tokens.size()) {
             return;
         }
-        // Freeze the lookup query at prefill. Model-generated tokens must not
-        // change which old spans are relevant to the input question.
-        const auto & s = span();
-        int query_start = 0;
-        int query_end = static_cast<int>(prompt.size());
-        if (s.kind == UserSpan::Kind::inkling || s.kind == UserSpan::Kind::none) {
-            constexpr int query_window = 32;
-            const int query_lower = std::max(0, int(prompt.size()) - query_window);
-            query_start = query_lower;
-            for (int i = query_end - 1; i >= query_lower; --i) {
-                const auto text = piece(prompt[i]);
-                if (text.find('?') == std::string::npos && text.find("？") == std::string::npos) {
-                    continue;
-                }
-                query_end = i + 1;
-                for (int j = i - 1; j >= query_lower; --j) {
-                    const auto prior = piece(prompt[j]);
-                    if (llama_vocab_is_control(vocab, prompt[j]) ||
-                        prior.find_first_of(".!?\n") != std::string::npos ||
-                        prior.find("。") != std::string::npos || prior.find("！") != std::string::npos ||
-                        prior.find("？") != std::string::npos) {
-                        query_start = j + 1;
-                        break;
-                    }
-                }
-                break;
-            }
+        last_raw_tail_hash = h;
+        gen_tail_tokens.assign(tail_tokens.begin() + static_cast<std::ptrdiff_t>(start), tail_tokens.end());
+        gen_tail_dirty = true;
+        if (record_prompt_end >= 0) {
+            refresh_gen_anchors();
         } else {
-            query_end = s.content_end;
-            while (query_end > s.content_start &&
-                   piece(prompt[query_end - 1]).find_first_not_of(" \t\r\n") == std::string::npos) {
-                --query_end;
-            }
-            constexpr int query_window = 64;
-            const int query_lower = std::max(s.content_start, query_end - query_window);
-            query_start = query_lower;
-            bool found_question = false;
-            for (int i = query_end - 1; i >= query_lower; --i) {
-                const auto text = piece(prompt[i]);
-                if (text.find('?') == std::string::npos && text.find("？") == std::string::npos) {
-                    continue;
-                }
-                found_question = true;
-                query_end = i + 1;
-                for (int j = i - 1; j >= query_lower; --j) {
-                    const auto prior = piece(prompt[j]);
-                    if (llama_vocab_is_control(vocab, prompt[j]) ||
-                        prior.find_first_of(".!?\n") != std::string::npos ||
-                        prior.find("。") != std::string::npos || prior.find("！") != std::string::npos ||
-                        prior.find("？") != std::string::npos) {
-                        query_start = j + 1;
-                        break;
-                    }
-                }
-                break;
-            }
-            if (!found_question) {
-                bool found_line = false;
-                for (int i = query_end - 1; i >= query_lower; --i) {
-                    const auto text = piece(prompt[i]);
-                    if (text.find('\n') != std::string::npos) {
-                        query_start = text.back() == '\n' ? i + 1 : i;
-                        found_line = true;
-                        break;
-                    }
-                }
-                if (!found_line) {
-                    query_start = std::max(s.content_start, query_end - 32);
-                }
-            }
+            gen_anchor_hash = gen_tail_tokens.empty() ? 0 : h;
         }
-        archive_end = query_start;
-        std::unordered_map<std::string, int> query;
-        for (int i = query_start; i < query_end; ++i) {
-            const auto word = term(prompt[i]);
-            if (!word.empty() && query.size() < 32) {
-                query.try_emplace(word, static_cast<int>(query.size()));
-            }
-        }
+    }
 
-        std::vector<int> counts(query.size());
-        matches.reserve(archive_end);
-        std::unordered_map<llama_token, int> cache;
-        for (int i = 0; i < archive_end; ++i) {
-            const auto token = prompt[i];
-            auto [entry, missing] = cache.try_emplace(token, -1);
-            if (missing) {
-                const auto found = query.find(term(token));
-                if (found != query.end()) {
-                    entry->second = found->second;
-                }
-            }
-            const int id = entry->second;
-            matches.push_back(id);
-            if (id >= 0) {
-                ++counts[id];
-            }
-        }
-        for (int count : counts) {
-            weights.push_back(std::log1p(double(archive_end) / (1.0 + count)));
-        }
-        win_counts.assign(weights.size(), 0);
+    uint64_t generation_tail_hash() const {
+        return gen_anchor_hash;
     }
 
     std::vector<llama_token> retrieve(int old_end) {
+        if (limit == 0 || old_end <= 0) {
+            return {};
+        }
+        ensure_matches();
         const int end = std::clamp(old_end, 0, archive_end);
-        if (limit == 0 || end == 0) {
+        if (end == 0) {
             return {};
         }
         if (end < win_end) {
@@ -1197,10 +1379,10 @@ public:
 
         struct Window {
             int begin = 0;
-            uint32_t terms = 0;
+            uint64_t terms = 0;
             double score = 0;
         };
-        const auto score = [&](uint32_t terms) {
+        const auto score = [&](uint64_t terms) {
             double result = 0;
             while (terms) {
                 const unsigned index = lowest_bit(terms);
@@ -1210,15 +1392,15 @@ public:
             return result;
         };
         const auto visit = [&](const auto & consider_window) {
-            std::array<int,32> counts{};
-            uint32_t terms = 0;
-            const auto bit = [](int id) { return uint32_t{1} << id; };
+            std::array<int, kMaxQueryTerms> counts{};
+            uint64_t terms = 0;
+            const auto bit = [](int id) { return uint64_t{1} << id; };
             for (int i = 0; i < end; ++i) {
                 const int enter = matches[i];
-                if (enter >= 0 && enter < 32 && counts[enter]++ == 0) terms |= bit(enter);
+                if (enter >= 0 && enter < kMaxQueryTerms && counts[enter]++ == 0) terms |= bit(enter);
                 if (i >= width) {
                     const int leave = matches[i - width];
-                    if (leave >= 0 && leave < 32 && --counts[leave] == 0) terms &= ~bit(leave);
+                    if (leave >= 0 && leave < kMaxQueryTerms && --counts[leave] == 0) terms &= ~bit(leave);
                 }
                 const int begin = i + 1 - width;
                 if (begin >= 0 && (begin % 4 == 0 || i + 1 == end) && terms) {
@@ -1227,13 +1409,13 @@ public:
             }
         };
         Window first, second;
-        visit([&](int begin, uint32_t terms) {
+        visit([&](int begin, uint64_t terms) {
             const double value = score(terms);
             // Equal coverage often occurs on both sides of a label. Keep
             // the continuation after the label rather than earlier framing.
             if (value >= first.score) first = {begin, terms, value};
         });
-        visit([&](int begin, uint32_t terms) {
+        visit([&](int begin, uint64_t terms) {
             if (begin + width > first.begin && first.begin + width > begin) return;
             const double gain = score(terms & ~first.terms);
             if (gain > 0 && gain >= second.score) second = {begin, terms, gain};
@@ -1367,8 +1549,13 @@ public:
             size_t n = 0;
             char unused = '\0';
             for (auto token : ids) {
-                const auto size = llama_token_to_piece(vocab, token, &unused, 0, 0, false);
-                n += size < 0 ? -size : size;
+                const auto it = piece_cache.find(token);
+                if (it != piece_cache.end()) {
+                    n += it->second.size();
+                } else {
+                    const auto size = llama_token_to_piece(vocab, token, &unused, 0, 0, false);
+                    n += size < 0 ? -size : size;
+                }
             }
             return n;
         };
@@ -1387,12 +1574,13 @@ public:
         if (cutoff <= begin) return retrieve_diverse(old_end);
         if (record_prompt_end != end) build_records(begin, end);
         if (records.empty()) return retrieve_diverse(old_end);
+        if (gen_tail_dirty) refresh_gen_anchors();
 
         const auto excluded = [&](const Record & record) {
             return record.excluded || (suffix_policy && record.suffix_excluded);
         };
         std::vector<size_t> selected;
-        uint32_t covered = 0;
+        uint64_t covered = 0;
         // Reserve space for three complete evidence records and a bounded
         // continuation of the record across the exact-window boundary.
         int remaining = 4 * limit;
@@ -1411,18 +1599,39 @@ public:
         const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
             return record.has_reference && record.end <= bridge && !excluded(record) && record.terms;
         }) >= 2;
-        for (int slot = 0; slot < 3; ++slot) {
+
+        // 2-hop bridge entities extracted from Slot 0 (up to 6 rarest non-query anchors/terms).
+        std::vector<std::pair<uint32_t, double>> bridge_targets;
+        const auto score_entity_targets = [](const Record & record,
+                                             const std::vector<std::pair<uint32_t, double>> & targets) {
+            double total = 0.0;
+            for (const auto & [tid, w] : targets) {
+                if (std::binary_search(record.entity_ids.begin(), record.entity_ids.end(), tid)) {
+                    total += w;
+                }
+            }
+            return total;
+        };
+
+        const bool has_gen_refresh = !gen_anchor_targets.empty();
+        const int primary_slots = has_gen_refresh ? 2 : 3;
+        for (int slot = 0; slot < primary_slots; ++slot) {
             double best = 0;
             size_t found = records.size();
             for (size_t i = 0; i < records.size(); ++i) {
                 const auto & record = records[i];
                 if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
-                    (focused_reference && !record.has_reference) ||
                     std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
-                const uint32_t new_terms = record.terms & ~covered;
-                if (!new_terms) continue;
-                const double value = (record.phrase_score + record_score(record.terms) +
-                                      record_score(new_terms)) * (record.has_reference ? 2 : 1);
+                const uint64_t new_terms = record.terms & ~covered;
+                const double bridge_val = (slot == 1 && !bridge_targets.empty())
+                    ? score_entity_targets(record, bridge_targets) : 0.0;
+                if (focused_reference && !record.has_reference && !(bridge_val > 0.0)) continue;
+                if (!new_terms && !(bridge_val > 0.0)) continue;
+                const double query_val = new_terms
+                    ? (record.phrase_score + record_score(record.terms) +
+                       record_score(new_terms)) * (record.has_reference ? 2 : 1)
+                    : 0.0;
+                const double value = query_val + bridge_val;
                 if (value > best) {
                     best = value;
                     found = i;
@@ -1433,10 +1642,86 @@ public:
             covered |= record.terms;
             remaining -= record.end - record.start;
             selected.push_back(found);
+
+            // After selecting Slot 0, extract up to 6 rarest non-query anchors/terms
+            // from Slot 0 (df <= max(4, records.size()/10)) for 2-hop bridging in Slot 1.
+            if (slot == 0 && !record.entity_ids.empty()) {
+                const uint32_t max_df = static_cast<uint32_t>(std::max<size_t>(4, records.size() / 10));
+                std::vector<uint32_t> cands;
+                cands.reserve(record.entity_ids.size());
+                for (uint32_t tid : record.entity_ids) {
+                    if (tid < bridge_df.size() && bridge_df[tid] >= 2 && bridge_df[tid] <= max_df) {
+                        cands.push_back(tid);
+                    }
+                }
+                std::sort(cands.begin(), cands.end(), [&](uint32_t a, uint32_t b) {
+                    if (bridge_is_anchor[a] != bridge_is_anchor[b]) {
+                        return bridge_is_anchor[a] > bridge_is_anchor[b];
+                    }
+                    if (bridge_df[a] != bridge_df[b]) return bridge_df[a] < bridge_df[b];
+                    return a < b;
+                });
+                if (cands.size() > 6) cands.resize(6);
+                bridge_targets.reserve(cands.size());
+                for (uint32_t tid : cands) {
+                    const double idf = std::log1p(double(records.size()) / (1.0 + bridge_df[tid]));
+                    bridge_targets.emplace_back(tid, idf * (bridge_is_anchor[tid] ? kAnchorMultiplier : 1.0));
+                }
+            }
         }
+
+        // Dynamic Rollover Recall Refresh: reserve 1 recall slot when a novel high-IDF
+        // symbol in the last 64 generated tokens matches an archived record.
+        if (has_gen_refresh) {
+            double best = 0;
+            size_t found = records.size();
+            for (size_t i = 0; i < records.size(); ++i) {
+                const auto & record = records[i];
+                if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
+                    std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
+                const double gen_val = score_entity_targets(record, gen_anchor_targets);
+                if (gen_val <= 0.0) continue;
+                const uint64_t new_terms = record.terms & ~covered;
+                const double value = gen_val + (new_terms ? 0.25 * record_score(new_terms) : 0.0);
+                if (value > best) {
+                    best = value;
+                    found = i;
+                }
+            }
+            if (found != records.size()) {
+                const auto & record = records[found];
+                covered |= record.terms;
+                remaining -= record.end - record.start;
+                selected.push_back(found);
+            } else if (selected.size() < 3) {
+                // Fall back to standard query slot if no archived line matched the generation tail.
+                double qbest = 0;
+                size_t qfound = records.size();
+                for (size_t i = 0; i < records.size(); ++i) {
+                    const auto & record = records[i];
+                    if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
+                        (focused_reference && !record.has_reference) ||
+                        std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
+                    const uint64_t new_terms = record.terms & ~covered;
+                    if (!new_terms) continue;
+                    const double value = (record.phrase_score + record_score(record.terms) +
+                                          record_score(new_terms)) * (record.has_reference ? 2 : 1);
+                    if (value > qbest) {
+                        qbest = value;
+                        qfound = i;
+                    }
+                }
+                if (qfound != records.size()) {
+                    const auto & record = records[qfound];
+                    covered |= record.terms;
+                    remaining -= record.end - record.start;
+                    selected.push_back(qfound);
+                }
+            }
+        }
+
         if (selected.size() < (s.kind == UserSpan::Kind::inkling ? 2u : 1u) &&
-            std::none_of(records.begin(),records.end(),
-                excluded)) {
+            std::none_of(records.begin(), records.end(), excluded)) {
             auto legacy = retrieve_diverse(old_end);
             if (legacy.empty() && !selected.empty()) {
                 restored_ranges = json::array();
@@ -1491,12 +1776,191 @@ private:
 
     struct Record {
         int start, end;
-        uint32_t terms;
+        uint64_t terms;
         double phrase_score;
         bool excluded;
         bool suffix_excluded;
         bool has_reference;
+        std::vector<uint32_t> entity_ids;
     };
+
+    void ensure_matches() {
+        if (matches_ready || limit == 0) {
+            return;
+        }
+        matches_ready = true;
+        // Freeze the lookup query at prefill. Model-generated tokens must not
+        // change which old spans are relevant to the input question.
+        const auto & s = span();
+        int query_start = 0;
+        int query_end = static_cast<int>(prompt.size());
+        if (s.kind == UserSpan::Kind::inkling || s.kind == UserSpan::Kind::none) {
+            constexpr int query_window = 32;
+            const int query_lower = std::max(0, int(prompt.size()) - query_window);
+            query_start = query_lower;
+            for (int i = query_end - 1; i >= query_lower; --i) {
+                const auto text = piece(prompt[i]);
+                if (text.find('?') == std::string::npos && text.find("？") == std::string::npos) {
+                    continue;
+                }
+                query_end = i + 1;
+                for (int j = i - 1; j >= query_lower; --j) {
+                    const auto prior = piece(prompt[j]);
+                    if (llama_vocab_is_control(vocab, prompt[j]) ||
+                        prior.find_first_of(".!?\n") != std::string::npos ||
+                        prior.find("。") != std::string::npos || prior.find("！") != std::string::npos ||
+                        prior.find("？") != std::string::npos) {
+                        query_start = j + 1;
+                        break;
+                    }
+                }
+                break;
+            }
+        } else {
+            query_end = s.content_end;
+            while (query_end > s.content_start &&
+                   piece(prompt[query_end - 1]).find_first_not_of(" \t\r\n") == std::string::npos) {
+                --query_end;
+            }
+            constexpr int query_window = 64;
+            const int query_lower = std::max(s.content_start, query_end - query_window);
+            query_start = query_lower;
+            bool found_question = false;
+            for (int i = query_end - 1; i >= query_lower; --i) {
+                const auto text = piece(prompt[i]);
+                if (text.find('?') == std::string::npos && text.find("？") == std::string::npos) {
+                    continue;
+                }
+                found_question = true;
+                query_end = i + 1;
+                for (int j = i - 1; j >= query_lower; --j) {
+                    const auto prior = piece(prompt[j]);
+                    if (llama_vocab_is_control(vocab, prompt[j]) ||
+                        prior.find_first_of(".!?\n") != std::string::npos ||
+                        prior.find("。") != std::string::npos || prior.find("！") != std::string::npos ||
+                        prior.find("？") != std::string::npos) {
+                        query_start = j + 1;
+                        break;
+                    }
+                }
+                break;
+            }
+            if (!found_question) {
+                bool found_line = false;
+                for (int i = query_end - 1; i >= query_lower; --i) {
+                    const auto text = piece(prompt[i]);
+                    if (text.find('\n') != std::string::npos) {
+                        query_start = text.back() == '\n' ? i + 1 : i;
+                        found_line = true;
+                        break;
+                    }
+                }
+                if (!found_line) {
+                    query_start = std::max(s.content_start, query_end - 32);
+                }
+            }
+        }
+        archive_end = query_start;
+        std::unordered_map<std::string, int> query;
+        std::vector<bool> query_is_anchor;
+        std::string query_str;
+        for (int i = query_start; i < query_end; ++i) {
+            if (!llama_vocab_is_control(vocab, prompt[i])) {
+                query_str += cached_piece(prompt[i]);
+            }
+        }
+        for (const auto & item : extract_anchors_and_parts(query_str)) {
+            if (static_cast<int>(query.size()) < kMaxQueryTerms) {
+                auto [it, inserted] = query.try_emplace(item.key, static_cast<int>(query.size()));
+                if (inserted) {
+                    query_is_anchor.push_back(item.is_anchor);
+                } else if (item.is_anchor) {
+                    query_is_anchor[it->second] = true;
+                }
+            }
+        }
+        for (int i = query_start; i < query_end; ++i) {
+            const auto word = term_from_piece(prompt[i], cached_piece(prompt[i]));
+            if (!word.empty() && static_cast<int>(query.size()) < kMaxQueryTerms) {
+                auto [it, inserted] = query.try_emplace(word, static_cast<int>(query.size()));
+                if (inserted) query_is_anchor.push_back(false);
+            }
+        }
+
+        std::vector<int> counts(query.size(), 0);
+        matches.reserve(archive_end);
+        std::unordered_map<llama_token, int> cache;
+        for (int i = 0; i < archive_end; ++i) {
+            const auto token = prompt[i];
+            auto [entry, missing] = cache.try_emplace(token, -1);
+            if (missing) {
+                const auto found = query.find(term_from_piece(token, cached_piece(token)));
+                if (found != query.end()) {
+                    entry->second = found->second;
+                }
+            }
+            const int id = entry->second;
+            matches.push_back(static_cast<int8_t>(id));
+            if (id >= 0) {
+                ++counts[id];
+            }
+        }
+        weights.clear();
+        weights.reserve(counts.size());
+        for (size_t i = 0; i < counts.size(); ++i) {
+            const double mult = (i < query_is_anchor.size() && query_is_anchor[i]) ? kAnchorMultiplier : 1.0;
+            weights.push_back(std::log1p(double(archive_end) / (1.0 + counts[i])) * mult);
+        }
+        win_counts.assign(weights.size(), 0);
+    }
+
+    void refresh_gen_anchors() {
+        gen_tail_dirty = false;
+        gen_anchor_targets.clear();
+        gen_anchor_hash = 0;
+        if (gen_tail_tokens.empty() || records.empty() || bridge_vocab.empty()) {
+            return;
+        }
+        std::string tail_text;
+        for (llama_token tok : gen_tail_tokens) {
+            if (!llama_vocab_is_control(vocab, tok)) {
+                tail_text += cached_piece(tok);
+            }
+        }
+        const uint32_t max_df = static_cast<uint32_t>(std::max<size_t>(4, records.size() / 10));
+        std::vector<uint32_t> matched;
+        for (const auto & item : extract_anchors_and_parts(tail_text)) {
+            if (query_term_keys.find(item.key) != query_term_keys.end()) continue;
+            const auto it = bridge_vocab.find(item.key);
+            if (it == bridge_vocab.end()) continue;
+            const uint32_t tid = it->second;
+            if (tid < bridge_df.size() && bridge_df[tid] >= 1 && bridge_df[tid] <= max_df) {
+                matched.push_back(tid);
+            }
+        }
+        if (matched.empty()) {
+            return;
+        }
+        std::sort(matched.begin(), matched.end());
+        matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
+        std::sort(matched.begin(), matched.end(), [&](uint32_t a, uint32_t b) {
+            if (bridge_is_anchor[a] != bridge_is_anchor[b]) {
+                return bridge_is_anchor[a] > bridge_is_anchor[b];
+            }
+            if (bridge_df[a] != bridge_df[b]) return bridge_df[a] < bridge_df[b];
+            return a < b;
+        });
+        if (matched.size() > 8) matched.resize(8);
+        uint64_t sig = 14695981039346656037ULL;
+        gen_anchor_targets.reserve(matched.size());
+        for (uint32_t tid : matched) {
+            const double idf = std::log1p(double(records.size()) / (1.0 + bridge_df[tid]));
+            gen_anchor_targets.emplace_back(tid, idf * (bridge_is_anchor[tid] ? kAnchorMultiplier : 1.0));
+            sig ^= static_cast<uint64_t>(tid);
+            sig *= 1099511628211ULL;
+        }
+        gen_anchor_hash = sig;
+    }
 
     static std::string ascii_lower(std::string_view text) {
         std::string out;
@@ -1515,6 +1979,12 @@ private:
             text.remove_suffix(1);
         }
         return text;
+    }
+
+    const std::string & cached_piece(llama_token token) const {
+        auto [entry, inserted] = piece_cache.try_emplace(token);
+        if (inserted) entry->second = piece(token);
+        return entry->second;
     }
 
     const UserSpan & span() const {
@@ -1647,16 +2117,13 @@ private:
         }
 
         // 5. Text-level chat template fallback + plain-text fallback.
-        std::unordered_map<llama_token, std::string> cache;
         std::string full_text;
         std::vector<size_t> offsets;
         offsets.reserve(length + 1);
         for (int i = 0; i < length; ++i) {
             offsets.push_back(full_text.size());
             if (!llama_vocab_is_control(vocab, prompt[i])) {
-                auto [entry, inserted] = cache.try_emplace(prompt[i]);
-                if (inserted) entry->second = piece(prompt[i]);
-                full_text += entry->second;
+                full_text += cached_piece(prompt[i]);
             }
         }
         offsets.push_back(full_text.size());
@@ -1767,7 +2234,7 @@ private:
             ? token : LLAMA_TOKEN_NULL;
     }
 
-    double record_score(uint32_t terms) const {
+    double record_score(uint64_t terms) const {
         double score = 0;
         while (terms) {
             const unsigned index = lowest_bit(terms);
@@ -1842,16 +2309,20 @@ private:
     void build_records(int begin, int end) {
         record_prompt_end = end;
         records.clear();
+        bridge_vocab.clear();
+        bridge_df.clear();
+        bridge_is_anchor.clear();
+        query_term_keys.clear();
+        record_weights.fill(0.0);
+
         // Cache token pieces once, including newlines. Never re-tokenize
-        // normalized text as evidence.
-        std::unordered_map<llama_token,std::string> cache;
+        // normalized text as evidence, and reuse piece_cache instead of re-calling piece().
         std::vector<std::pair<int,int>> lines;
         int start = begin;
         for (int i = begin; i < end; ++i) {
             const auto token = prompt[i];
-            auto [entry, inserted] = cache.try_emplace(token);
-            if (inserted) entry->second = piece(token);
-            if (entry->second.find('\n') != std::string::npos || llama_vocab_is_control(vocab, token)) {
+            const auto & text = cached_piece(token);
+            if (text.find('\n') != std::string::npos || llama_vocab_is_control(vocab, token)) {
                 if (i + 1 > start) lines.push_back({start, i + 1});
                 start = i + 1;
             }
@@ -1859,21 +2330,21 @@ private:
         if (start < end) lines.push_back({start, end});
         while (!lines.empty() && std::all_of(prompt.begin() + lines.back().first,
                  prompt.begin() + lines.back().second, [&](llama_token id) {
-                     return cache.at(id).find_first_not_of(" \t\n\r") == std::string::npos;
+                     return cached_piece(id).find_first_not_of(" \t\n\r") == std::string::npos;
                  })) lines.pop_back();
         if (lines.size() < 3) return;
         const int query_start = std::max(lines.back().first, end - 128);
         const auto reference_continues = [&](int token, int step) {
             for (int i = token; i >= begin && i < end; i += step) {
                 if (llama_vocab_is_control(vocab, prompt[i])) return false;
-                const auto & text = cache.at(prompt[i]);
+                const auto & text = cached_piece(prompt[i]);
                 if (!text.empty()) return reference_char(step < 0 ? text.back() : text.front());
             }
             return false;
         };
         const int query_begin = std::max(lines.back().first, end - 256);
         std::string query_text;
-        for (int i = query_begin; i < end; ++i) query_text += cache.at(prompt[i]);
+        for (int i = query_begin; i < end; ++i) query_text += cached_piece(prompt[i]);
         const auto labels = excluded_labels(query_text);
         const bool query_left_continues = reference_continues(query_begin - 1, -1);
         std::vector<std::string> references;
@@ -1892,14 +2363,14 @@ private:
                     ++i;
                     continue;
                 }
-                const size_t start = i;
+                const size_t ref_start = i;
                 // Only valid if left boundary is not a reference_char.
-                if (start ? reference_char(query_text[start - 1]) : query_left_continues) {
+                if (ref_start ? reference_char(query_text[ref_start - 1]) : query_left_continues) {
                     ++i;
                     continue;
                 }
-                size_t j = start + 1;
-                const size_t max_prefix = std::min(n, start + 16);
+                size_t j = ref_start + 1;
+                const size_t max_prefix = std::min(n, ref_start + 16);
                 while (j < max_prefix && is_alnum(static_cast<unsigned char>(query_text[j]))) {
                     ++j;
                 }
@@ -1911,8 +2382,8 @@ private:
                            (is_alnum(static_cast<unsigned char>(query_text[k])) || query_text[k] == '-')) {
                         ++k;
                     }
-                    if (k >= j + 3 && reference_boundary(query_text, start, k, query_left_continues, false)) {
-                        references.emplace_back(query_text, start, k - start);
+                    if (k >= j + 3 && reference_boundary(query_text, ref_start, k, query_left_continues, false)) {
+                        references.emplace_back(query_text, ref_start, k - ref_start);
                         i = k;
                         continue;
                     }
@@ -1920,39 +2391,56 @@ private:
                 ++i;
             }
         }
-        std::unordered_map<std::string,int> query;
-        std::unordered_map<uint64_t,int> phrases;
+
+        // Collect all candidate query terms (anchors + sub-atoms + token-level non-ASCII)
+        // and bigram phrases using cached pieces.
+        struct QueryCand {
+            std::string key;
+            bool is_anchor = false;
+            int first_seen = 0;
+        };
+        std::vector<QueryCand> query_cands;
+        std::unordered_map<std::string, size_t> query_cand_idx;
+        const auto add_query_cand = [&](std::string key, bool is_anchor) {
+            if (key.empty()) return;
+            auto [it, inserted] = query_cand_idx.try_emplace(key, query_cands.size());
+            if (inserted) {
+                query_cands.push_back({std::move(key), is_anchor, static_cast<int>(query_cands.size())});
+            } else if (is_anchor) {
+                query_cands[it->second].is_anchor = true;
+            }
+        };
+
+        std::string tail_query_text;
+        std::unordered_map<uint64_t, int> phrases;
         const auto join = [](llama_token a, llama_token b) {
             return (static_cast<uint64_t>(a) << 32) | static_cast<uint32_t>(b);
         };
         for (int i = query_start; i < end; ++i) {
             const auto token = prompt[i];
-            auto word = term(token);
-            if (!word.empty() && query.size() < 32) query.try_emplace(std::move(word),query.size());
-            if (i > query_start) phrases.try_emplace(join(prompt[i - 1], token),0);
-        }
-        if (query.empty()) return;
-        std::unordered_map<llama_token,int> index;
-        std::array<int,32> counts{};
-        for (int i = begin; i < query_start; ++i) {
-            auto [entry, added] = index.try_emplace(prompt[i], -1);
-            if (added) {
-                const auto word = query.find(term(prompt[i]));
-                if (word != query.end()) entry->second = word->second;
+            if (!llama_vocab_is_control(vocab, token)) {
+                const auto & p = cached_piece(token);
+                tail_query_text += p;
+                auto w = term_from_piece(token, p);
+                if (!w.empty()) add_query_cand(std::move(w), false);
             }
-            if (entry->second >= 0) ++counts[entry->second];
-            if (i > begin) {
-                const auto hit = phrases.find(join(prompt[i-1], prompt[i]));
-                if (hit != phrases.end()) ++hit->second;
-            }
+            if (i > query_start) phrases.try_emplace(join(prompt[i - 1], token), 0);
         }
-        for (size_t i = 0; i < query.size(); ++i)
-            record_weights[i] = std::log1p(double(query_start - begin) / (1.0 + counts[i]));
+        for (auto & item : extract_anchors_and_parts(tail_query_text)) {
+            add_query_cand(std::move(item.key), item.is_anchor);
+        }
+        if (query_cands.empty()) return;
+
+        for (int i = begin + 1; i < query_start; ++i) {
+            const auto hit = phrases.find(join(prompt[i - 1], prompt[i]));
+            if (hit != phrases.end()) ++hit->second;
+        }
         std::unordered_map<uint64_t, double> phrase_weights;
         phrase_weights.reserve(phrases.size());
         for (const auto & kv : phrases) {
             phrase_weights.emplace(kv.first, std::log1p(double(query_start - begin) / (1.0 + kv.second)));
         }
+
         std::vector<std::pair<int,int>> candidates;
         candidates.reserve(lines.size());
         const int max_rec = std::max(4, 2 * limit);
@@ -1970,28 +2458,64 @@ private:
                 }
             }
         }
+
+        struct PendingRecord {
+            int a, b;
+            double phrase_score;
+            bool excluded;
+            bool suffix_excluded;
+            bool has_reference;
+            std::vector<uint32_t> term_ids;
+        };
+        std::vector<PendingRecord> pending;
+        pending.reserve(candidates.size());
+
+        const auto intern_term = [&](const std::string & key, bool is_anchor) -> uint32_t {
+            auto [it, inserted] = bridge_vocab.try_emplace(key, static_cast<uint32_t>(bridge_df.size()));
+            if (inserted) {
+                bridge_df.push_back(0);
+                bridge_is_anchor.push_back(is_anchor ? 1 : 0);
+            } else if (is_anchor) {
+                bridge_is_anchor[it->second] = 1;
+            }
+            return it->second;
+        };
+
         for (const auto & line : candidates) {
-            const auto [a,b] = line;
-            if (b > query_start || b-a < 3 || b-a > max_rec ||
-                std::any_of(prompt.begin()+a,prompt.begin()+b,[&](llama_token token) {
-                    return llama_vocab_is_control(vocab,token);
+            const auto [a, b] = line;
+            if (b > query_start || b - a < 3 || b - a > max_rec ||
+                std::any_of(prompt.begin() + a, prompt.begin() + b, [&](llama_token token) {
+                    return llama_vocab_is_control(vocab, token);
                 })) continue;
-            uint32_t terms = 0;
-            double score = 0;
-            for (int i=a; i<b; ++i) {
-                const int k = index.at(prompt[i]);
-                if (k >= 0) terms |= uint32_t{1} << k;
+
+            std::string raw;
+            double pscore = 0;
+            std::vector<uint32_t> rec_ids;
+            for (int i = a; i < b; ++i) {
+                const auto & p = cached_piece(prompt[i]);
+                raw += p;
+                auto w = term_from_piece(prompt[i], p);
+                if (!w.empty()) {
+                    rec_ids.push_back(intern_term(w, false));
+                }
                 if (i > a) {
-                    const auto p = phrase_weights.find(join(prompt[i-1], prompt[i]));
-                    if (p != phrase_weights.end()) score += p->second;
+                    const auto ph = phrase_weights.find(join(prompt[i - 1], prompt[i]));
+                    if (ph != phrase_weights.end()) pscore += ph->second;
                 }
             }
+            for (const auto & item : extract_anchors_and_parts(raw)) {
+                rec_ids.push_back(intern_term(item.key, item.is_anchor));
+            }
+            std::sort(rec_ids.begin(), rec_ids.end());
+            rec_ids.erase(std::unique(rec_ids.begin(), rec_ids.end()), rec_ids.end());
+            for (uint32_t tid : rec_ids) {
+                ++bridge_df[tid];
+            }
+
             bool excluded = false;
             bool suffix_excluded = false;
             bool has_reference = false;
             if (!labels.empty() || !references.empty()) {
-                std::string raw;
-                for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
                 if (!labels.empty()) {
                     const auto heading = record_heading(raw);
                     const auto normalized = ascii_lower(trim_spaces(heading));
@@ -2008,18 +2532,69 @@ private:
                     }
                 }
                 if (!references.empty()) {
-                    has_reference = std::any_of(references.begin(),references.end(),[&](const std::string & ref) {
-                        for (size_t start = raw.find(ref); start != std::string::npos; start = raw.find(ref, start + 1)) {
-                            const size_t stop = start + ref.size();
-                            if (reference_boundary(raw, start, stop,
-                                    start == 0 && reference_continues(line.first - 1, -1),
+                    has_reference = std::any_of(references.begin(), references.end(), [&](const std::string & ref) {
+                        for (size_t pos = raw.find(ref); pos != std::string::npos; pos = raw.find(ref, pos + 1)) {
+                            const size_t stop = pos + ref.size();
+                            if (reference_boundary(raw, pos, stop,
+                                    pos == 0 && reference_continues(line.first - 1, -1),
                                     stop == raw.size() && reference_continues(line.second, 1))) return true;
                         }
                         return false;
                     });
                 }
             }
-            records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference});
+            pending.push_back({a, b, pscore, excluded, suffix_excluded, has_reference, std::move(rec_ids)});
+        }
+        if (pending.empty()) return;
+
+        // Prioritize exact compound anchors and rarest IDF terms into the 64-bit mask.
+        const auto cand_df = [&](const QueryCand & c) -> uint32_t {
+            const auto it = bridge_vocab.find(c.key);
+            return it != bridge_vocab.end() ? bridge_df[it->second] : 0u;
+        };
+        std::sort(query_cands.begin(), query_cands.end(), [&](const QueryCand & a, const QueryCand & b) {
+            const uint32_t dfa = cand_df(a);
+            const uint32_t dfb = cand_df(b);
+            const bool hita = dfa > 0;
+            const bool hitb = dfb > 0;
+            if (hita != hitb) return hita > hitb;
+            if (a.is_anchor != b.is_anchor) return a.is_anchor > b.is_anchor;
+            if (dfa != dfb) return dfa < dfb;
+            return a.first_seen < b.first_seen;
+        });
+
+        const size_t qcount = std::min<size_t>(query_cands.size(), kMaxQueryTerms);
+        std::vector<int8_t> term_to_qbit(bridge_df.size(), -1);
+        for (size_t qi = 0; qi < qcount; ++qi) {
+            const auto & c = query_cands[qi];
+            query_term_keys.emplace(c.key, static_cast<int>(qi));
+            const auto it = bridge_vocab.find(c.key);
+            const uint32_t df = it != bridge_vocab.end() ? bridge_df[it->second] : 0u;
+            const double idf = std::log1p(double(pending.size()) / (1.0 + df));
+            record_weights[qi] = idf * (c.is_anchor ? kAnchorMultiplier : 1.0);
+            if (it != bridge_vocab.end()) {
+                term_to_qbit[it->second] = static_cast<int8_t>(qi);
+            }
+        }
+
+        records.reserve(pending.size());
+        for (auto & pr : pending) {
+            uint64_t terms = 0;
+            std::vector<uint32_t> non_query_ids;
+            non_query_ids.reserve(pr.term_ids.size());
+            for (uint32_t tid : pr.term_ids) {
+                const int8_t qbit = term_to_qbit[tid];
+                if (qbit >= 0) {
+                    terms |= uint64_t{1} << qbit;
+                } else {
+                    non_query_ids.push_back(tid);
+                }
+            }
+            records.push_back({pr.a, pr.b, terms, pr.phrase_score, pr.excluded,
+                               pr.suffix_excluded, pr.has_reference, std::move(non_query_ids)});
+        }
+        if (gen_tail_dirty) {
+            refresh_gen_anchors();
         }
     }
 
@@ -2034,13 +2609,13 @@ private:
         return size > 0 ? std::string(bytes, size) : std::string{};
     }
 
-    std::string term(llama_token token) const {
+    std::string term_from_piece(llama_token token, std::string_view text) const {
         if (llama_vocab_is_control(vocab, token)) {
             return {};
         }
         std::string result;
         bool non_ascii = false;
-        for (const unsigned char c : piece(token)) {
+        for (const unsigned char c : text) {
             if (!word_char(c)) {
                 continue;
             }
@@ -2056,6 +2631,8 @@ private:
     RenderedUserSpan rendered;
     mutable bool span_ready = false;
     mutable UserSpan user_span;
+    mutable std::unordered_map<llama_token, std::string> piece_cache;
+    bool matches_ready = false;
     int archive_end = 0;
     std::vector<int8_t> matches;
     std::vector<double> weights;
@@ -2068,8 +2645,17 @@ private:
     double best_score = 0;
     json restored_ranges = json::array();
     int record_prompt_end = -1;
-    std::array<double,32> record_weights{};
+    std::array<double, kMaxQueryTerms> record_weights{};
     std::vector<Record> records;
+    std::unordered_map<std::string, uint32_t> bridge_vocab;
+    std::vector<uint32_t> bridge_df;
+    std::vector<uint8_t> bridge_is_anchor;
+    std::unordered_map<std::string, int> query_term_keys;
+    std::vector<llama_token> gen_tail_tokens;
+    std::vector<std::pair<uint32_t, double>> gen_anchor_targets;
+    uint64_t last_raw_tail_hash = 0;
+    uint64_t gen_anchor_hash = 0;
+    bool gen_tail_dirty = false;
 };
 
 using TokenObserver = std::function<bool(const std::vector<llama_token> &)>;

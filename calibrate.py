@@ -8,15 +8,70 @@ from transformers import AutoModelForCausalLM
 from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
 
 
+def add_early_context_args(parser):
+    parser.add_argument("--early-layers",type=int,default=0,
+                        help="Number of early transformer layers used for chunk summarization (0 = layer-0 embeddings)")
+    parser.add_argument("--chunk-slots",type=int,default=1,
+                        help="Number of Perceiver bottleneck slots per chunk (1 = legacy single-vector pooling)")
+    parser.add_argument("--perceiver-dim",type=int,default=None,
+                        help="Cross-attention projection width for PerceiverChunkBottleneck (defaults to rank)")
+    return parser
+
+
+class PerceiverChunkBottleneck(nn.Module):
+    def __init__(self,width,chunk_slots,perceiver_dim):
+        super().__init__()
+        if not (1<=chunk_slots<=16 and 1<=perceiver_dim<=2048):
+            raise ValueError("invalid PerceiverChunkBottleneck dimensions")
+        self.width=width
+        self.chunk_slots=chunk_slots
+        self.perceiver_dim=perceiver_dim
+        self.perceiver_q=nn.Parameter(torch.randn(chunk_slots,perceiver_dim)*(perceiver_dim**-0.5))
+        self.perceiver_k=nn.Linear(width,perceiver_dim,bias=False)
+        self.perceiver_v=nn.Linear(width,perceiver_dim,bias=False)
+        self.perceiver_o=nn.Linear(perceiver_dim,width,bias=False)
+        nn.init.zeros_(self.perceiver_o.weight)
+
+    @staticmethod
+    def _unit(x):
+        x=x.float()
+        return x*x.square().mean(-1,keepdim=True).clamp_min(1e-12).rsqrt()
+
+    def forward(self,states,mask=None):
+        normed=self._unit(states)
+        k=self.perceiver_k(normed)
+        v=self.perceiver_v(normed)
+        logits=torch.einsum("pd,...cd->...pc",self.perceiver_q,k)/(self.perceiver_dim**0.5)
+        if mask is not None:
+            logits=logits.masked_fill(~mask.unsqueeze(-2),-torch.inf)
+        attn=logits.softmax(-1)
+        ctx=torch.einsum("...pc,...cd->...pd",attn,v)
+        slot_mean=torch.einsum("...pc,...cw->...pw",attn,normed)
+        return slot_mean+self.perceiver_o(ctx)
+
+
+def extract_early_hidden(model,ids,early_layers):
+    if early_layers<=0:
+        return model.get_input_embeddings()(ids)
+    outputs=model.base_model(input_ids=ids[None],output_hidden_states=True,use_cache=False)
+    return outputs.hidden_states[early_layers][0]
+
+
 class Hierarchy(nn.Module):
     def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None,
-                 salience_heads=1,nonlinear_mlp=False):
+                 salience_heads=1,nonlinear_mlp=False,early_layers=0,chunk_slots=1,
+                 perceiver_dim=None):
         super().__init__()
         if not (1<=salience_heads<=8 and width%salience_heads==0):
             raise ValueError("invalid salience_heads")
+        if not (0<=early_layers<=64 and 1<=chunk_slots<=16):
+            raise ValueError("invalid early_layers or chunk_slots")
         self.width,self.chunk,self.prefix=width,chunk,prefix
         self.salience_heads=salience_heads
         self.nonlinear_mlp=nonlinear_mlp
+        self.early_layers=early_layers
+        self.chunk_slots=chunk_slots
+        self.perceiver_dim=(perceiver_dim or rank) if chunk_slots>1 else 0
         self.mtp_steps=mtp_steps
         self.mtp_rank=mtp_rank or rank
         self.register_buffer("scale",torch.tensor(scale))
@@ -35,6 +90,8 @@ class Hierarchy(nn.Module):
             self.mtp_down=nn.Linear(2*width,self.mtp_rank,bias=False)
             self.mtp_up=nn.Linear(self.mtp_rank,mtp_steps*width,bias=False)
             nn.init.normal_(self.mtp_up.weight,mean=0.0,std=0.02/(self.mtp_rank**0.5))
+        if chunk_slots>1:
+            self.perceiver=PerceiverChunkBottleneck(width,chunk_slots,self.perceiver_dim)
 
     @staticmethod
     def unit(x):
@@ -43,6 +100,13 @@ class Hierarchy(nn.Module):
 
     def summarize(self,chunks,partial):
         chunks=chunks.float()
+        if self.chunk_slots>1:
+            mask=None
+            if partial:
+                mask=torch.ones(chunks.shape[:2],dtype=torch.bool,device=chunks.device)
+                mask[0,:self.chunk-partial]=False
+            slots=self.perceiver(chunks,mask=mask)
+            return (self.scale*self.unit(slots)).reshape(-1,self.width)
         if self.salience_heads==1:
             logits=self.chunk_weights+chunks@self.salience/(self.scale*self.width**.5)
             if partial:
@@ -105,6 +169,7 @@ def nll(model,hierarchy,row,tail,device,teacher=None):
     ids=torch.tensor(row["ids"],device=device)
     with torch.no_grad():
         embeddings=model.get_input_embeddings()(ids)
+        chunk_states=extract_early_hidden(model,ids,hierarchy.early_layers) if hierarchy.early_layers>0 else embeddings
     offset=row["prompt_tokens"]
     chunk=hierarchy.chunk
     initial_tail=tail if tail else offset%chunk
@@ -120,7 +185,7 @@ def nll(model,hierarchy,row,tail,device,teacher=None):
     kl=embeddings.new_zeros((),dtype=torch.float32)
     kl_tokens=0
     while position<len(ids):
-        archive=embeddings[:archived]
+        archive=chunk_states[:archived]
         if partial:
             archive=F.pad(archive,(0,0,chunk-partial,0))
         summary=hierarchy.summarize(archive.reshape(-1,chunk,hierarchy.width),partial).to(embeddings.dtype)
@@ -172,6 +237,7 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
         for row in rows:
             ids=torch.tensor(row["ids"],device=device)
             embeddings=model.get_input_embeddings()(ids)
+            chunk_states=extract_early_hidden(model,ids,hierarchy.early_layers) if hierarchy.early_layers>0 else embeddings
             offset=row["prompt_tokens"]
             chunk=hierarchy.chunk
             initial_tail=tail if tail else offset%chunk
@@ -180,7 +246,7 @@ def collect_mtp_samples(model,hierarchy,rows,tail,device):
             current=embeddings[archived:offset]
             position=offset
             while position<len(ids):
-                archive=embeddings[:archived]
+                archive=chunk_states[:archived]
                 if partial:
                     archive=F.pad(archive,(0,0,chunk-partial,0))
                 summary=hierarchy.summarize(archive.reshape(-1,chunk,hierarchy.width),partial).to(embeddings.dtype)
@@ -342,7 +408,8 @@ def export(module,path,source,config,audit):
             tensors["embedding_rms"]=value.detach().cpu().float().numpy().reshape(1)
         else:
             value=value.softmax(-1) if key=="chunk_weights" else value
-            tensors[key.removesuffix(".weight")]=value.detach().cpu().float().numpy()
+            name=key.removeprefix("perceiver.").removesuffix(".weight")
+            tensors[name]=value.detach().cpu().float().numpy()
     write_sidecar(path,source,config,audit,tensors)
 
 
@@ -351,11 +418,14 @@ def train(args,source,source_sha,path):
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
     salience_heads=getattr(args,"salience_heads",None) or 1
     nonlinear_mlp=bool(getattr(args,"nonlinear_mlp",False))
+    early_layers=int(getattr(args,"early_layers",0) or 0)
+    chunk_slots=int(getattr(args,"chunk_slots",1) or 1)
+    perceiver_dim=getattr(args,"perceiver_dim",None)
     names=("chunk_size","prefix_tokens","rank","prompt_tail_tokens","training_steps")
     config=dict(zip(names,(args.chunk,args.prefix,args.rank,args.tail,args.steps),strict=True))
     if not (4<=args.chunk<=2048 and args.chunk%4==0 and 2<=args.prefix<=32 and
             1<=args.rank<=256 and 0<=args.tail<args.chunk and 1<=args.steps and args.lr>0 and
-            0<=mtp_steps<=4 and 1<=mtp_rank<=256):
+            0<=mtp_steps<=4 and 1<=mtp_rank<=256 and 0<=early_layers<=64 and 1<=chunk_slots<=16):
         raise ValueError("invalid calibration dimensions or optimizer settings")
     if mtp_steps>0:
         config["mtp_steps"]=mtp_steps
@@ -364,6 +434,11 @@ def train(args,source,source_sha,path):
         config["salience_heads"]=salience_heads
     if nonlinear_mlp:
         config["nonlinear_mlp"]=1
+    if early_layers>0:
+        config["early_layers"]=early_layers
+    if chunk_slots>1:
+        config["chunk_slots"]=chunk_slots
+        config["perceiver_dim"]=perceiver_dim or args.rank
     torch.set_num_threads(min(4,torch.get_num_threads()))
     torch.manual_seed(42)
     train_raw,eval_raw=examples(args.train),examples(args.validation)
@@ -384,7 +459,9 @@ def train(args,source,source_sha,path):
     if not np.isfinite(scale) or scale<=0:raise ValueError("invalid input embedding scale")
     hierarchy=Hierarchy(embeddings.shape[1],args.chunk,args.prefix,args.rank,scale,
                         mtp_steps=mtp_steps,mtp_rank=mtp_rank,
-                        salience_heads=salience_heads,nonlinear_mlp=nonlinear_mlp).to(device)
+                        salience_heads=salience_heads,nonlinear_mlp=nonlinear_mlp,
+                        early_layers=early_layers,chunk_slots=chunk_slots,
+                        perceiver_dim=perceiver_dim).to(device)
     before=evaluate(model,hierarchy,validation,args.tail,device)
     if not np.isfinite(before):raise ValueError("non-finite held-out calibration metric")
     best_nll,best_gain=before,1.0
