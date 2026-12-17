@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import resource
 import sys
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -17,6 +21,83 @@ from photon_adapter.greedy_eval import score_isolated_qa_row
 from photon_adapter.icae_encoder import ICAEEncoder
 from photon_adapter.metrics import compression_report, summarize_scores
 from photon_adapter.runtime_utils import load_frozen_model, tokenize_transformers
+
+
+def percentile_ns(samples_ns: Sequence[int], pct: float) -> float:
+    """Linearly interpolated percentile over nanosecond latency samples."""
+    if not samples_ns:
+        return 0.0
+    ordered = sorted(samples_ns)
+    if len(ordered) == 1:
+        return float(ordered[0])
+    pos = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = pos - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def summarize_latencies_ns(samples_ns: Sequence[int]) -> dict[str, float | int]:
+    """Summarize nanosecond timings into millisecond min/mean/p50/p95/p99/max."""
+    if not samples_ns:
+        return {
+            "count": 0,
+            "min_ms": 0.0,
+            "mean_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+        }
+    ordered = sorted(samples_ns)
+    return {
+        "count": len(ordered),
+        "min_ms": ordered[0] / 1e6,
+        "mean_ms": (sum(ordered) / len(ordered)) / 1e6,
+        "p50_ms": percentile_ns(ordered, 50.0) / 1e6,
+        "p95_ms": percentile_ns(ordered, 95.0) / 1e6,
+        "p99_ms": percentile_ns(ordered, 99.0) / 1e6,
+        "max_ms": ordered[-1] / 1e6,
+    }
+
+
+def peak_rss_mb() -> float:
+    """Return peak resident set size of the current process in MiB."""
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return rss / (1024.0 * 1024.0)
+    return rss / 1024.0
+
+
+def benchmark_callable(
+    fn: Callable[[], Any],
+    *,
+    warmup: int = 0,
+    runs: int = 1,
+) -> tuple[Any, dict[str, Any]]:
+    """Run optional warmup iterations followed by timed perf_counter_ns runs."""
+    for _ in range(max(0, warmup)):
+        fn()
+    samples_ns: list[int] = []
+    last_result: Any = None
+    for _ in range(max(1, runs)):
+        t0 = time.perf_counter_ns()
+        last_result = fn()
+        samples_ns.append(time.perf_counter_ns() - t0)
+    stats: dict[str, Any] = {
+        "warmup": max(0, warmup),
+        "runs": max(1, runs),
+        **summarize_latencies_ns(samples_ns),
+        "peak_rss_mb": peak_rss_mb(),
+    }
+    return last_result, stats
+
+
+def format_benchmark_report(report: dict[str, Any], *, as_json: bool = False) -> str:
+    """Format benchmark report as compact JSON (--json) or readable indented JSON."""
+    if as_json:
+        return json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(report, ensure_ascii=False, indent=2)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,6 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-new-tokens", type=int, default=48)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--warmup", type=int, default=0, help="Warmup row evaluations before timing")
+    parser.add_argument("--runs", type=int, default=1, help="Number of timed passes over validation rows")
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Emit single-line JSON output")
     return parser
 
 
@@ -84,18 +168,47 @@ def main(argv: list[str] | None = None) -> int:
     embed = model.get_input_embeddings()
 
     trained_rows, zero_rows = [], []
+    trained_latencies_ns: list[int] = []
+    zero_latencies_ns: list[int] = []
+    warmup = max(0, args.warmup)
+    runs = max(1, args.runs)
+
     with torch.no_grad():
-        for row in rows:
-            trained_rows.append(score_isolated_qa_row(
-                model, encoder, embed, row, tokenizer,
+        for i in range(min(warmup, len(rows))):
+            score_isolated_qa_row(
+                model, encoder, embed, rows[i], tokenizer,
                 soft_tokens=soft_tokens, width=config["width"],
                 zero_memory=False, max_new_tokens=args.max_new_tokens,
-            ))
-            zero_rows.append(score_isolated_qa_row(
-                model, encoder, embed, row, tokenizer,
+            )
+            score_isolated_qa_row(
+                model, encoder, embed, rows[i], tokenizer,
                 soft_tokens=soft_tokens, width=config["width"],
                 zero_memory=True, max_new_tokens=args.max_new_tokens,
-            ))
+            )
+
+        for run_idx in range(runs):
+            pass_trained, pass_zero = [], []
+            for row in rows:
+                t0 = time.perf_counter_ns()
+                t_res = score_isolated_qa_row(
+                    model, encoder, embed, row, tokenizer,
+                    soft_tokens=soft_tokens, width=config["width"],
+                    zero_memory=False, max_new_tokens=args.max_new_tokens,
+                )
+                trained_latencies_ns.append(time.perf_counter_ns() - t0)
+                pass_trained.append(t_res)
+
+                t1 = time.perf_counter_ns()
+                z_res = score_isolated_qa_row(
+                    model, encoder, embed, row, tokenizer,
+                    soft_tokens=soft_tokens, width=config["width"],
+                    zero_memory=True, max_new_tokens=args.max_new_tokens,
+                )
+                zero_latencies_ns.append(time.perf_counter_ns() - t1)
+                pass_zero.append(z_res)
+            if run_idx == runs - 1:
+                trained_rows = pass_trained
+                zero_rows = pass_zero
 
     prompt_median = sorted(r["prompt_tokens"] for r in trained_rows)[len(trained_rows) // 2]
     trained = summarize_scores(trained_rows)
@@ -113,6 +226,13 @@ def main(argv: list[str] | None = None) -> int:
         "delta_f1": trained.get("token_f1", 0) - zero.get("token_f1", 0),
         "delta_primary": delta_primary,
         "delta_digit_em": trained.get("digit_em", 0) - zero.get("digit_em", 0),
+        "benchmark": {
+            "warmup": warmup,
+            "runs": runs,
+            "trained_latency_ms": summarize_latencies_ns(trained_latencies_ns),
+            "zero_latency_ms": summarize_latencies_ns(zero_latencies_ns),
+            "peak_rss_mb": peak_rss_mb(),
+        },
         "interpretation": (
             "Trained memory beats zero-memory on greedy fact primary_score."
             if delta_primary > 0
@@ -124,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             for i in range(min(3, len(trained_rows)))
         ],
     }
-    text = json.dumps(report, ensure_ascii=False, indent=2)
+    text = format_benchmark_report(report, as_json=args.json_output)
     print(text, flush=True)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
