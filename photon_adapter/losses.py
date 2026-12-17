@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+
+import numpy as np
 
 try:
     import torch
@@ -17,6 +20,296 @@ else:
 def _require_torch():
     if _IMPORT_ERROR is not None:
         raise ImportError(f"losses require torch ({_IMPORT_ERROR})") from _IMPORT_ERROR
+
+
+def _is_torch_tensor(value) -> bool:
+    return torch is not None and isinstance(value, torch.Tensor)
+
+
+if torch is not None:
+    class _ChunkedLogSumExp(torch.autograd.Function):
+        """Memory-bounded online logsumexp along the last dimension."""
+
+        @staticmethod
+        def forward(ctx, logits: "torch.Tensor", chunk_vocab: int):
+            vocab = logits.shape[-1]
+            chunk = max(1, min(int(chunk_vocab), vocab))
+            m = torch.full(
+                logits.shape[:-1], float("-inf"), device=logits.device, dtype=torch.float32,
+            )
+            s = torch.zeros(
+                logits.shape[:-1], device=logits.device, dtype=torch.float32,
+            )
+            for start in range(0, vocab, chunk):
+                block = logits[..., start:start + chunk].float()
+                b_max = block.max(dim=-1).values
+                new_m = torch.maximum(m, b_max)
+                s = s * torch.exp(m - new_m) + torch.exp(block - new_m.unsqueeze(-1)).sum(dim=-1)
+                m = new_m
+            lse = m + torch.log(s.clamp_min(1e-30))
+            ctx.save_for_backward(logits, lse)
+            ctx.chunk_vocab = chunk
+            return lse
+
+        @staticmethod
+        def backward(ctx, grad_output: "torch.Tensor"):
+            logits, lse = ctx.saved_tensors
+            vocab = logits.shape[-1]
+            chunk = ctx.chunk_vocab
+            grad_in = torch.empty_like(logits)
+            g_scale = grad_output.float().unsqueeze(-1)
+            lse_u = lse.unsqueeze(-1)
+            for start in range(0, vocab, chunk):
+                block = logits[..., start:start + chunk].float()
+                probs = torch.exp(block - lse_u)
+                grad_in[..., start:start + chunk] = (g_scale * probs).to(logits.dtype)
+            return grad_in, None
+else:
+    _ChunkedLogSumExp = None
+
+
+def chunked_logsumexp(logits, chunk_vocab: int = 4096):
+    """Compute logsumexp along the last axis in vocab chunks without [T, V] FP32 staging."""
+    if _is_torch_tensor(logits):
+        return _ChunkedLogSumExp.apply(logits, int(chunk_vocab))
+    arr = np.asarray(logits)
+    if arr.ndim < 1 or arr.shape[-1] == 0:
+        raise ValueError(f"logits must have non-empty last dimension; got {arr.shape}")
+    vocab = arr.shape[-1]
+    chunk = max(1, min(int(chunk_vocab), vocab))
+    m = np.full(arr.shape[:-1], -np.inf, dtype=np.float32)
+    s = np.zeros(arr.shape[:-1], dtype=np.float32)
+    for start in range(0, vocab, chunk):
+        block = np.asarray(arr[..., start:start + chunk], dtype=np.float32)
+        b_max = np.max(block, axis=-1)
+        new_m = np.maximum(m, b_max)
+        s = s * np.exp(m - new_m) + np.sum(np.exp(block - new_m[..., None]), axis=-1)
+        m = new_m
+    return m + np.log(np.maximum(s, 1e-30))
+
+
+def pack_sparse_topk_targets(logits, k: int = 64, target_ids=None, chunk_vocab: int = 4096):
+    """Compress teacher logits [..., V] into Top-K (int32 indices, fp16 log_probs) + tail_log_prob.
+
+    If ``target_ids`` is provided, every valid target token (``0 <= id < V``) is guaranteed
+    to appear inside the K retained slots (replacing the smallest Top-K slot if absent)
+    so ground-truth targets never fall into the residual tail bucket.
+    """
+    if int(k) < 1:
+        raise ValueError(f"k must be >= 1; got {k}")
+
+    if _is_torch_tensor(logits):
+        vocab = logits.shape[-1]
+        k_eff = min(int(k), vocab)
+        orig_prefix = logits.shape[:-1]
+        flat = logits.reshape(-1, vocab)
+        n_rows = flat.shape[0]
+        with torch.no_grad():
+            lse = chunked_logsumexp(flat, chunk_vocab=chunk_vocab)  # (N,) fp32
+            top_vals, top_idx = torch.topk(flat.float(), k=k_eff, dim=-1, largest=True, sorted=True)
+            top_log_p = top_vals - lse.unsqueeze(-1)
+            if target_ids is not None:
+                t_ids = target_ids.to(device=flat.device, dtype=torch.long).reshape(-1)
+                valid = (t_ids >= 0) & (t_ids < vocab)
+                if valid.any():
+                    present = (top_idx == t_ids.unsqueeze(-1)).any(dim=-1)
+                    need_insert = valid & (~present)
+                    if need_insert.any():
+                        rows = torch.nonzero(need_insert, as_tuple=False).squeeze(-1)
+                        ins_ids = t_ids[rows]
+                        ins_logits = flat[rows, ins_ids].float()
+                        top_idx[rows, k_eff - 1] = ins_ids
+                        top_log_p[rows, k_eff - 1] = ins_logits - lse[rows]
+            if k_eff == vocab:
+                tail_log_p = torch.full((n_rows,), float("-inf"), device=flat.device, dtype=torch.float32)
+            else:
+                lse_top = torch.logsumexp(top_log_p, dim=-1)
+                diff = lse_top.clamp_max(0.0)
+                tail_mass = -torch.expm1(diff)
+                tail_log_p = torch.where(
+                    tail_mass > 1e-12,
+                    torch.log(tail_mass.clamp_min(1e-30)),
+                    torch.full_like(tail_mass, float("-inf")),
+                )
+            indices = top_idx.to(torch.int32).reshape(*orig_prefix, k_eff)
+            log_probs = top_log_p.clamp(-65000.0, 0.0).to(torch.float16).reshape(*orig_prefix, k_eff)
+            tail_out = tail_log_p.reshape(*orig_prefix)
+            return indices, log_probs, tail_out
+
+    # Pure-NumPy path
+    arr = np.asarray(logits)
+    if arr.ndim < 1 or arr.shape[-1] == 0:
+        raise ValueError(f"logits must have non-empty last dimension; got {arr.shape}")
+    vocab = arr.shape[-1]
+    k_eff = min(int(k), vocab)
+    orig_prefix = arr.shape[:-1]
+    flat = arr.reshape(-1, vocab)
+    n_rows = flat.shape[0]
+    lse = chunked_logsumexp(flat, chunk_vocab=chunk_vocab).astype(np.float64)
+
+    if k_eff == vocab:
+        order = np.argsort(-flat, axis=-1)
+        top_idx = order.astype(np.int32)
+        top_vals = np.take_along_axis(flat, order, axis=-1).astype(np.float64)
+    else:
+        part_idx = np.argpartition(flat, vocab - k_eff, axis=-1)[:, -k_eff:]
+        part_vals = np.take_along_axis(flat, part_idx, axis=-1)
+        local_order = np.argsort(-part_vals, axis=-1)
+        top_idx = np.take_along_axis(part_idx, local_order, axis=-1).astype(np.int32)
+        top_vals = np.take_along_axis(part_vals, local_order, axis=-1).astype(np.float64)
+
+    top_log_p = top_vals - lse[:, None]
+
+    if target_ids is not None:
+        t_ids = np.asarray(target_ids, dtype=np.int64).reshape(-1)
+        valid = (t_ids >= 0) & (t_ids < vocab)
+        if np.any(valid):
+            present = np.any(top_idx == t_ids[:, None], axis=-1)
+            need_insert = valid & (~present)
+            if np.any(need_insert):
+                rows = np.nonzero(need_insert)[0]
+                ins_ids = t_ids[rows]
+                ins_logits = flat[rows, ins_ids].astype(np.float64)
+                top_idx[rows, k_eff - 1] = ins_ids.astype(np.int32)
+                top_log_p[rows, k_eff - 1] = ins_logits - lse[rows]
+
+    if k_eff == vocab:
+        tail_log_p = np.full((n_rows,), -np.inf, dtype=np.float32)
+    else:
+        # Stable log(1 - sum_k exp(top_log_p)) in float64.
+        max_top = np.max(top_log_p, axis=-1)
+        lse_top = max_top + np.log(np.sum(np.exp(top_log_p - max_top[:, None]), axis=-1))
+        diff = np.minimum(lse_top, 0.0)
+        tail_mass = -np.expm1(diff)
+        with np.errstate(divide="ignore"):
+            tail_log_p = np.where(
+                tail_mass > 1e-12,
+                np.log(np.maximum(tail_mass, 1e-30)),
+                -np.inf,
+            ).astype(np.float32)
+
+    indices = top_idx.reshape(*orig_prefix, k_eff)
+    log_probs = np.clip(top_log_p, -65000.0, 0.0).astype(np.float16).reshape(*orig_prefix, k_eff)
+    tail_out = tail_log_p.reshape(*orig_prefix)
+    return indices, log_probs, tail_out
+
+
+def sparse_topk_tail_kl(
+    student_logits,
+    topk_indices,
+    topk_log_p,
+    tail_log_p,
+    chunk_vocab: int = 4096,
+    reduction: str = "batchmean",
+    return_grad: bool = False,
+):
+    """Forward KL(teacher || student) over Top-K tokens + residual tail bucket.
+
+    Uses chunked online logsumexp so full ``[T, V]`` FP32 vocabulary tensors are
+    never materialized. Supports both PyTorch tensors (differentiable via
+    ``_ChunkedLogSumExp``) and NumPy arrays (with optional exact analytic gradient
+    via ``return_grad=True``).
+    """
+    if reduction not in ("batchmean", "sum", "mean", "none"):
+        raise ValueError(f"unsupported reduction={reduction!r}")
+
+    if _is_torch_tensor(student_logits):
+        if return_grad:
+            raise ValueError("return_grad=True is only supported for NumPy inputs; use autograd in PyTorch")
+        vocab = student_logits.shape[-1]
+        k_eff = topk_indices.shape[-1]
+        flat_s = student_logits.reshape(-1, vocab)
+        idx = topk_indices.to(device=flat_s.device, dtype=torch.long).reshape(-1, k_eff)
+        t_log_p = topk_log_p.to(device=flat_s.device, dtype=torch.float32).reshape(-1, k_eff)
+        t_tail_log_p = tail_log_p.to(device=flat_s.device, dtype=torch.float32).reshape(-1)
+
+        lse = chunked_logsumexp(flat_s, chunk_vocab=chunk_vocab)  # (N,) fp32
+        s_topk = torch.gather(flat_s, dim=-1, index=idx).float()
+        s_log_q = s_topk - lse.unsqueeze(-1)  # (N, K)
+
+        p_topk = torch.exp(t_log_p)
+        kl_topk = (p_topk * (t_log_p - s_log_q)).sum(dim=-1)
+
+        has_tail = torch.isfinite(t_tail_log_p) & (t_tail_log_p > -50.0)
+        if has_tail.any():
+            p_tail = torch.where(has_tail, torch.exp(t_tail_log_p.clamp(-50.0, 0.0)), torch.zeros_like(t_tail_log_p))
+            s_lse_top = torch.logsumexp(s_log_q, dim=-1).clamp_max(-1e-7)
+            s_tail_mass = (-torch.expm1(s_lse_top)).clamp_min(1e-12)
+            s_tail_log_q = torch.log(s_tail_mass)
+            kl_tail = torch.where(has_tail, p_tail * (t_tail_log_p - s_tail_log_q), torch.zeros_like(kl_topk))
+            per_row = kl_topk + kl_tail
+        else:
+            per_row = kl_topk
+
+        per_row = per_row.clamp_min(0.0)
+        if reduction == "none":
+            return per_row.reshape(student_logits.shape[:-1])
+        if reduction == "sum":
+            return per_row.sum()
+        return per_row.mean()
+
+    # Pure-NumPy path
+    arr = np.asarray(student_logits)
+    vocab = arr.shape[-1]
+    orig_prefix = arr.shape[:-1]
+    flat_s = arr.reshape(-1, vocab)
+    n_rows = flat_s.shape[0]
+    idx = np.asarray(topk_indices, dtype=np.int64).reshape(n_rows, -1)
+    t_log_p = np.asarray(topk_log_p, dtype=np.float32).reshape(n_rows, -1)
+    t_tail_log_p = np.asarray(tail_log_p, dtype=np.float32).reshape(n_rows)
+
+    lse = chunked_logsumexp(flat_s, chunk_vocab=chunk_vocab)  # (N,) fp32
+    s_topk = np.take_along_axis(flat_s, idx, axis=-1).astype(np.float32)
+    s_log_q = s_topk - lse[:, None]
+
+    p_topk = np.exp(t_log_p)
+    kl_topk = np.sum(p_topk * (t_log_p - s_log_q), axis=-1)
+
+    has_tail = np.isfinite(t_tail_log_p) & (t_tail_log_p > -50.0)
+    p_tail = np.where(has_tail, np.exp(np.clip(t_tail_log_p, -50.0, 0.0)), 0.0).astype(np.float32)
+
+    max_s_top = np.max(s_log_q, axis=-1)
+    s_lse_top = max_s_top + np.log(np.sum(np.exp(s_log_q - max_s_top[:, None]), axis=-1))
+    s_tail_mass = np.maximum(-np.expm1(np.minimum(s_lse_top, -1e-7)), 1e-12)
+    s_tail_log_q = np.log(s_tail_mass).astype(np.float32)
+
+    safe_t_tail = np.where(has_tail, t_tail_log_p, 0.0).astype(np.float32)
+    kl_tail = np.where(has_tail, p_tail * (safe_t_tail - s_tail_log_q), 0.0).astype(np.float32)
+    per_row = np.maximum(kl_topk + kl_tail, 0.0)
+
+    if reduction == "none":
+        loss = per_row.reshape(orig_prefix)
+    elif reduction == "sum":
+        loss = float(np.sum(per_row))
+    else:
+        loss = float(np.mean(per_row))
+
+    if not return_grad:
+        return loss
+
+    # Exact chunked gradient dL/dz without materializing full [N, V] FP32 softmax.
+    # For v in S_K:    dL/dz_v = (sum_k p_k + p_tail) * q_v - p_v
+    # For v not in S_K: dL/dz_v = (sum_k p_k + p_tail * (1 - 1/q_tail)) * q_v
+    scale_factor = 1.0 if reduction in ("sum", "none") else (1.0 / max(1, n_rows))
+    p_top_sum = np.sum(p_topk, axis=-1)  # (N,)
+    tail_ratio = np.where(has_tail, p_tail / s_tail_mass, 0.0).astype(np.float32)
+    # Non-topK coefficient on q_v: p_top_sum + p_tail - tail_ratio
+    non_topk_coeff = (p_top_sum + p_tail - tail_ratio) * scale_factor  # (N,)
+    # Correction added on top-K slots: +tail_ratio * q_k - p_k (scaled)
+    q_topk = np.exp(s_log_q)
+    topk_delta = (tail_ratio[:, None] * q_topk - p_topk) * scale_factor  # (N, K)
+
+    grad = np.empty_like(flat_s, dtype=np.float32)
+    chunk = max(1, min(int(chunk_vocab), vocab))
+    for start in range(0, vocab, chunk):
+        end = min(vocab, start + chunk)
+        block = np.asarray(flat_s[:, start:end], dtype=np.float32)
+        q_block = np.exp(block - lse[:, None])
+        grad[:, start:end] = non_topk_coeff[:, None] * q_block
+
+    row_arange = np.arange(n_rows)[:, None]
+    np.add.at(grad, (row_arange, idx), topk_delta)
+    return loss, grad.reshape(arr.shape)
 
 
 @dataclass
@@ -179,12 +472,14 @@ def isolated_qa_loss(model, prefix_embeds, response_embeds, response_ids, lora_m
 
 def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
                    response_ids, lora_modules=None, past_key_values=None,
-                   student_logits=None, teacher_logits=None):
+                   student_logits=None, teacher_logits=None,
+                   sparse_teacher=None, chunk_vocab: int = 4096):
     """KL(student || teacher) where student cannot see the raw document tokens.
 
     Optionally accepts precomputed ``student_logits`` (to share the forward pass
-    with ``isolated_qa_loss``) and cached ``teacher_logits`` to avoid re-running
-    the frozen teacher every step.
+    with ``isolated_qa_loss``), cached ``teacher_logits``, or packed
+    ``sparse_teacher=(indices, log_probs, tail_log_prob)`` from
+    ``pack_sparse_topk_targets`` to compute chunked Top-K + tail-bucket KL.
     """
     _require_torch()
     from photon_adapter.icae_encoder import ICAEEncoder
@@ -201,6 +496,12 @@ def isolated_qa_kl(model, student_prefix, teacher_embeds, response_start: int,
         student = ICAEEncoder.decode_frozen(
             model, student_inputs[None], lora_modules, past_key_values=past_key_values,
         )[0, -response_len:]
+    if sparse_teacher is not None:
+        topk_idx, topk_lp, tail_lp = sparse_teacher
+        return sparse_topk_tail_kl(
+            student, topk_idx, topk_lp, tail_lp,
+            chunk_vocab=chunk_vocab, reduction="batchmean",
+        )
     if teacher_logits is not None:
         teacher = teacher_logits.to(device=student.device, dtype=torch.float32)
     else:

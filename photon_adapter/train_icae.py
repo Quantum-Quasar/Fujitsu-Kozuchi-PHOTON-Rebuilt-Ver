@@ -14,10 +14,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from calibrate import ActiveCoreSetSampler, row_token_features
 from photon_adapter.curriculum import icae_p0_curriculum, recommend_soft_tokens
 from photon_adapter.greedy_eval import evaluate_greedy_fact
 from photon_adapter.icae_encoder import ICAEEncoder
-from photon_adapter.losses import ae_full_loss, isolated_qa_kl, isolated_qa_loss
+from photon_adapter.losses import (
+    ae_full_loss,
+    isolated_qa_kl,
+    isolated_qa_loss,
+    pack_sparse_topk_targets,
+)
 from photon_adapter.lora_inject import set_lora_enabled
 from photon_adapter.runtime_utils import (
     load_frozen_model,
@@ -57,6 +63,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Conditioning path: soft prompt concat vs memory KV cache")
     parser.add_argument("--init-adapter", type=Path, default=None,
                         help="Warm-start from an existing icae_p0 checkpoint")
+    parser.add_argument("--sparse-topk-kl", type=int, default=0,
+                        help="Sparse Top-K + residual tail-bucket QA KL distillation (0 = full-vocab KL)")
+    parser.add_argument("--active-coreset", action="store_true",
+                        help="Enable leverage-score + online grad-norm ActiveCoreSetSampler")
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument(
         "--select-by",
@@ -86,6 +96,8 @@ def main(argv: list[str] | None = None) -> int:
             "soft_tokens": args.soft_tokens,
             "lora_rank": args.lora_rank,
             "inject": args.inject,
+            "sparse_topk_kl": args.sparse_topk_kl,
+            "active_coreset": args.active_coreset,
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
             "output": str(args.output),
         }
@@ -212,6 +224,29 @@ def main(argv: list[str] | None = None) -> int:
             model, prefix, emb, ids_t, encoder.lora_modules, past_key_values=past,
         )
 
+    sparse_qa_cache: dict[int, tuple] = {}
+
+    def get_sparse_qa_teacher(row: dict, doc_ids, q_ids, r_ids):
+        if args.sparse_topk_kl <= 0 or len(r_ids) < 1:
+            return None
+        key = id(row)
+        cached = sparse_qa_cache.get(key)
+        if cached is not None:
+            return cached
+        with torch.no_grad():
+            teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
+            teacher_emb = embed(teacher_ids)
+            response_start = len(doc_ids) + len(q_ids)
+            t_logits = model(inputs_embeds=teacher_emb[:-1][None], use_cache=False).logits[
+                0, response_start - 1: response_start - 1 + len(r_ids)
+            ]
+            idx, lp, tail_lp = pack_sparse_topk_targets(
+                t_logits, k=args.sparse_topk_kl, target_ids=r_ids,
+            )
+            packed = (idx.to("cpu"), lp.to("cpu"), tail_lp.to("cpu"))
+            sparse_qa_cache[key] = packed
+            return packed
+
     def stage_loss(stage_name: str, row: dict, step_index: int):
         doc_ids, q_ids, r_ids, doc_emb, q_emb, r_emb = row_parts(row)
         past, memory = compress(doc_emb)
@@ -236,13 +271,21 @@ def main(argv: list[str] | None = None) -> int:
                 model, student_inputs[None], encoder.lora_modules, past_key_values=past,
             )[0, -len(r_ids):]
             qa = torch.nn.functional.cross_entropy(student_logits.float(), r_ids)
-            teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
-            teacher_emb = embed(teacher_ids)
-            response_start = len(doc_ids) + len(q_ids)
-            kl = isolated_qa_kl(
-                model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
-                past_key_values=past, student_logits=student_logits,
-            )
+            sparse_teacher = get_sparse_qa_teacher(row, doc_ids, q_ids, r_ids)
+            if sparse_teacher is not None:
+                kl = isolated_qa_kl(
+                    model, prefix, None, 0, r_ids, encoder.lora_modules,
+                    past_key_values=past, student_logits=student_logits,
+                    sparse_teacher=sparse_teacher,
+                )
+            else:
+                teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
+                teacher_emb = embed(teacher_ids)
+                response_start = len(doc_ids) + len(q_ids)
+                kl = isolated_qa_kl(
+                    model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
+                    past_key_values=past, student_logits=student_logits,
+                )
         win_ids, win_emb = ae_window(row, doc_ids, doc_emb, step_index)
         ae = ae_full_loss(
             model, encoder.ae_prefix(memory)[0], win_emb, win_ids, encoder.lora_modules,
@@ -288,11 +331,17 @@ def main(argv: list[str] | None = None) -> int:
 
     history = []
     best_state = snapshot_encoder()
+    train_features = row_token_features(training) if args.active_coreset else None
 
     for stage in curriculum.stages:
         if stage.steps <= 0:
             continue
         optimizer = torch.optim.AdamW(params, lr=stage.lr)
+        sampler = (
+            ActiveCoreSetSampler(len(training), features=train_features, seed=42)
+            if args.active_coreset
+            else None
+        )
         before = eval_stage(stage.name)
         before_sel, before_extra = selection_metric(stage.name, before)
         print(json.dumps({
@@ -307,13 +356,19 @@ def main(argv: list[str] | None = None) -> int:
         stage_best = snapshot_encoder()
         for step in range(stage.steps):
             optimizer.zero_grad()
-            row = training[step % len(training)]
+            if sampler is not None:
+                row_idx, ht_weight = sampler.sample_one()
+            else:
+                row_idx, ht_weight = step % len(training), 1.0
+            row = training[row_idx]
             parts = stage_loss(stage.name, row, step_index=step)
             loss = parts["total"]
             if not torch.isfinite(loss):
                 raise ValueError(f"non-finite loss in {stage.name}")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            (loss * ht_weight if sampler is not None else loss).backward()
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+            if sampler is not None:
+                sampler.update(row_idx, grad_norm / max(ht_weight, 1e-6))
             optimizer.step()
             if (step + 1) % args.log_every == 0 or step + 1 == stage.steps:
                 score = eval_stage(stage.name)
@@ -379,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
             "select_by": args.select_by,
             "greedy_limit": args.greedy_limit,
             "inject": args.inject,
+            "sparse_topk_kl": args.sparse_topk_kl,
+            "active_coreset": args.active_coreset,
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
         },
     }

@@ -6,11 +6,26 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from gguf import GGUFReader, dequantize
 import numpy as np
 
-from calibration_data import examples, tokenize, write_sidecar
-from converter import digest
+try:
+    from gguf import GGUFReader, dequantize
+except ImportError as _gguf_err:  # pragma: no cover
+    GGUFReader = None
+    dequantize = None
+    _GGUF_IMPORT_ERROR = _gguf_err
+else:
+    _GGUF_IMPORT_ERROR = None
+
+from calibrate import ActiveCoreSetSampler, row_token_features
+try:
+    from calibration_data import examples, tokenize, write_sidecar
+    from converter import digest
+except ImportError as _cal_native_dep_err:  # pragma: no cover
+    examples = tokenize = write_sidecar = digest = None
+    _CAL_NATIVE_DEP_ERROR = _cal_native_dep_err
+else:
+    _CAL_NATIVE_DEP_ERROR = None
 
 
 def latent_serving_audit(score):
@@ -40,7 +55,21 @@ def serving_prefix_nll(score, target_tokens):
     return nll
 
 
+def select_native_coreset(training, coreset_size=None, seed: int = 42):
+    """Select a leverage-score ActiveCoreSetSampler subset for native calibration."""
+    n_items = len(training)
+    if n_items <= 1:
+        return list(training), np.arange(n_items, dtype=np.int64), np.ones(n_items, dtype=np.float64), None
+    k = min(n_items, int(coreset_size) if coreset_size else max(4, (n_items + 1) // 2))
+    sampler = ActiveCoreSetSampler(n_items, features=row_token_features(training), seed=seed)
+    indices, weights = sampler.select_subset(k)
+    subset = [training[int(i)] for i in indices]
+    return subset, indices, weights, sampler
+
+
 def train(args, source, source_sha, output):
+    if GGUFReader is None or dequantize is None:
+        raise ImportError(f"native calibration requires gguf ({_GGUF_IMPORT_ERROR})")
     chunk, prefix, rank = args.chunk, args.prefix, args.rank
     if not (4 <= chunk <= 2048 and chunk % 4 == 0 and 0 <= args.tail < chunk
             and 2 <= prefix <= 32 and 1 <= rank <= 256 and args.steps > 0):
@@ -50,6 +79,14 @@ def train(args, source, source_sha, output):
         raise ValueError("the calibration and validation prompts must be distinct")
     training = tokenize(args.worker, source, train_rows, args.calibration_max_tokens, chunk)
     validation = tokenize(args.worker, source, eval_rows, args.calibration_max_tokens, chunk)
+    active_coreset = bool(getattr(args, "active_coreset", False))
+    coreset_size = getattr(args, "coreset_size", None)
+    if active_coreset and len(training) > 4:
+        active_training, core_idx, _, core_sampler = select_native_coreset(
+            training, coreset_size=coreset_size, seed=42,
+        )
+    else:
+        active_training, core_idx, core_sampler = training, None, None
     validation_target_tokens = sum(len(row["ids"]) - row["prompt_tokens"] for row in validation)
     table = next(tensor for tensor in GGUFReader(source).tensors if tensor.name == "token_embd.weight")
     width = int(table.shape[0])
@@ -137,7 +174,9 @@ def train(args, source, source_sha, output):
                 best_train = math.inf
                 for gain in probe_gains:
                     candidate = (0.0, gain, 1.0)
-                    loss = score(candidate, training)
+                    loss = score(candidate, active_training)
+                    if core_sampler is not None and math.isfinite(loss):
+                        core_sampler.update(core_idx, abs(best_train - loss) if math.isfinite(best_train) else 1.0)
                     if loss < best_train:
                         point, best_train = candidate, loss
                 bounds = ((-4.0, 4.0), (0.0, 2.0), (0.25, 1.0))
@@ -155,7 +194,9 @@ def train(args, source, source_sha, output):
                         if abs(value - base[axis]) < 1e-6:
                             continue
                         candidate = base[:axis] + (value,) + base[axis + 1:]
-                        loss = score(candidate, training)
+                        loss = score(candidate, active_training)
+                        if core_sampler is not None and math.isfinite(loss):
+                            core_sampler.update(core_idx, abs(best_train - loss) / max(delta, 1e-6))
                         if loss < best_train:
                             point, best_train, improved = candidate, loss, True
                     if not improved:
@@ -192,7 +233,8 @@ def train(args, source, source_sha, output):
                     engine.kill()
                     engine.wait()
     audit = {"backend": "native", "device": args.calibration_device, "train_examples": len(training),
-             "validation_examples": len(validation), "train_examples_used": len(training),
+             "validation_examples": len(validation), "train_examples_used": len(active_training),
+             "active_coreset": active_coreset,
              "validation_nll_initial": before, "validation_nll_final": after,
              "validation_serving_prefix_nll_initial": serving_before,
              "validation_serving_prefix_nll_final": serving_after,
