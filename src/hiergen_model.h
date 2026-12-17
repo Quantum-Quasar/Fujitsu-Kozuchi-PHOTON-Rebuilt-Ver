@@ -1,5 +1,414 @@
 #pragma once
 
+// ============================================================================
+// Persistent Content-Addressed MMAP CoarseKvDiskStore (Round 12 PR 3)
+// Keyed by 128-bit chained Merkle hash + sidecar fingerprint:
+//   <cache_dir>/<fingerprint>/<hi>_<lo>.kvbin
+// ============================================================================
+
+struct alignas(64) CoarseKvBlobHeader {
+    char     magic[4];      // "PHKV"
+    uint32_t version;       // 1
+    uint64_t checksum;      // 64-bit checksum over hidden + state payload
+    uint32_t n_chunks;      // number of coarse chunks in sequence state
+    uint32_t hidden_dim;    // hidden state width in floats
+    uint64_t state_bytes;   // llama_state_seq_get_data byte length
+    uint64_t merkle_hi;     // 128-bit chained Merkle key (high 64 bits)
+    uint64_t merkle_lo;     // 128-bit chained Merkle key (low 64 bits)
+    uint32_t flags;         // bit 0: compact_kv (Q8_0)
+    uint32_t header_crc;    // 32-bit FNV-1a over header bytes [0..52)
+    uint64_t reserved;      // zero-filled padding to 64 bytes
+};
+static_assert(sizeof(CoarseKvBlobHeader) == 64, "CoarseKvBlobHeader must be 64 bytes");
+static_assert(alignof(CoarseKvBlobHeader) == 64, "CoarseKvBlobHeader must be 64-byte aligned");
+
+struct CoarseMerkleKey {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+
+    bool operator==(const CoarseMerkleKey & other) const noexcept {
+        return hi == other.hi && lo == other.lo;
+    }
+    bool operator!=(const CoarseMerkleKey & other) const noexcept {
+        return !(*this == other);
+    }
+
+    std::string hex_filename() const {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%016llx_%016llx.kvbin",
+                      static_cast<unsigned long long>(hi),
+                      static_cast<unsigned long long>(lo));
+        return std::string(buf);
+    }
+};
+
+class CoarseMerkleHasher {
+public:
+    static inline uint64_t splitmix64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    static uint64_t checksum64(const uint8_t * data, size_t len, uint64_t seed = 0xcbf29ce484222325ULL) noexcept {
+        uint64_t h1 = seed ^ (len * 0x9e3779b97f4a7c15ULL);
+        uint64_t h2 = splitmix64(seed ^ 0xd6e8feb86659fd93ULL);
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) {
+            uint64_t word = 0;
+            std::memcpy(&word, data + i, sizeof(word));
+            h1 = splitmix64(h1 ^ word);
+            h2 = (h2 * 0x100000001b3ULL) ^ word;
+        }
+        if (i < len) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, data + i, len - i);
+            h1 = splitmix64(h1 ^ tail);
+            h2 = (h2 * 0x100000001b3ULL) ^ tail;
+        }
+        return splitmix64(h1 ^ (h2 << 13) ^ (h2 >> 7));
+    }
+
+    static uint32_t header_crc32(const CoarseKvBlobHeader & hdr) noexcept {
+        const auto * bytes = reinterpret_cast<const uint8_t *>(&hdr);
+        uint32_t h = 2166136261u;
+        for (size_t i = 0; i < 52; ++i) {
+            h ^= static_cast<uint32_t>(bytes[i]);
+            h *= 16777619u;
+        }
+        return h;
+    }
+
+    CoarseMerkleHasher(std::string_view sidecar_fp, uint32_t chunk_size, uint32_t flags = 0) noexcept {
+        const uint64_t fp_h = checksum64(
+            reinterpret_cast<const uint8_t *>(sidecar_fp.data()), sidecar_fp.size(),
+            0x517cc1b727220a95ULL);
+        state_.hi = splitmix64(fp_h ^ (static_cast<uint64_t>(chunk_size) << 32) ^ flags);
+        state_.lo = splitmix64(fp_h ^ 0x94d049bb133111ebULL ^ (static_cast<uint64_t>(flags) << 17));
+    }
+
+    CoarseMerkleKey extend_chunk(const int32_t * tokens, size_t count) noexcept {
+        const uint64_t chunk_h1 = checksum64(
+            reinterpret_cast<const uint8_t *>(tokens), count * sizeof(int32_t),
+            state_.hi ^ static_cast<uint64_t>(count));
+        const uint64_t chunk_h2 = checksum64(
+            reinterpret_cast<const uint8_t *>(tokens), count * sizeof(int32_t),
+            state_.lo ^ (static_cast<uint64_t>(count) * 0x9e3779b97f4a7c15ULL));
+        const uint64_t next_hi = splitmix64(state_.hi ^ chunk_h1 ^ (chunk_h2 >> 17));
+        const uint64_t next_lo = splitmix64(state_.lo ^ chunk_h2 ^ (next_hi << 11));
+        state_.hi = next_hi;
+        state_.lo = next_lo;
+        return state_;
+    }
+
+    CoarseMerkleKey current() const noexcept { return state_; }
+
+private:
+    CoarseMerkleKey state_;
+};
+
+class CoarseKvDiskStore {
+public:
+    static constexpr uint32_t kFormatVersion = 1;
+    static constexpr size_t kAlignBytes = 64;
+
+    struct Stats {
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t corruptions_rejected = 0;
+        uint64_t evictions = 0;
+        uint64_t saves = 0;
+    };
+
+    CoarseKvDiskStore(fs::path cache_dir, std::string fingerprint,
+                      uint64_t max_bytes = 512ULL * 1024 * 1024)
+        : root_dir_(std::move(cache_dir)),
+          fingerprint_(sanitize_fingerprint(fingerprint)),
+          store_dir_(root_dir_ / fingerprint_),
+          max_bytes_(max_bytes) {}
+
+    static std::string sanitize_fingerprint(std::string_view raw) {
+        std::string out;
+        out.reserve(std::min<size_t>(raw.size(), 64));
+        for (char c : raw) {
+            const bool ok = (c >= '0' && c <= '9') ||
+                            (c >= 'a' && c <= 'z') ||
+                            (c >= 'A' && c <= 'Z') ||
+                            c == '_' || c == '-';
+            if (ok) {
+                out.push_back(c);
+                if (out.size() == 64) break;
+            }
+        }
+        return out.empty() ? std::string("default") : out;
+    }
+
+    static size_t aligned_payload_offset(uint32_t hidden_dim) noexcept {
+        const size_t raw = sizeof(CoarseKvBlobHeader) + static_cast<size_t>(hidden_dim) * sizeof(float);
+        return (raw + (kAlignBytes - 1)) & ~(kAlignBytes - 1);
+    }
+
+    fs::path blob_path(const CoarseMerkleKey & key) const {
+        return store_dir_ / key.hex_filename();
+    }
+
+    const fs::path & store_dir() const noexcept { return store_dir_; }
+    uint64_t max_bytes() const noexcept { return max_bytes_; }
+    const Stats & stats() const noexcept { return stats_; }
+
+    // Atomic write-to-.tmp + fs::rename, followed by LRU byte-cap eviction.
+    bool save(const CoarseMerkleKey & key, uint32_t n_chunks,
+              const float * hidden_data, uint32_t hidden_dim,
+              const uint8_t * state_data, uint64_t state_bytes,
+              uint32_t flags = 0) {
+        if (!hidden_data || hidden_dim == 0 || !state_data || state_bytes == 0) {
+            return false;
+        }
+        std::error_code ec;
+        fs::create_directories(store_dir_, ec);
+        if (ec) {
+            return false;
+        }
+        const size_t payload_offset = aligned_payload_offset(hidden_dim);
+        const size_t hidden_bytes = static_cast<size_t>(hidden_dim) * sizeof(float);
+        const size_t pad_bytes = payload_offset - (sizeof(CoarseKvBlobHeader) + hidden_bytes);
+
+        uint64_t payload_cksum = CoarseMerkleHasher::checksum64(
+            reinterpret_cast<const uint8_t *>(hidden_data), hidden_bytes, 0x243f6a8885a308d3ULL);
+        payload_cksum = CoarseMerkleHasher::checksum64(state_data, static_cast<size_t>(state_bytes), payload_cksum);
+
+        CoarseKvBlobHeader hdr{};
+        hdr.magic[0] = 'P';
+        hdr.magic[1] = 'H';
+        hdr.magic[2] = 'K';
+        hdr.magic[3] = 'V';
+        hdr.version = kFormatVersion;
+        hdr.checksum = payload_cksum;
+        hdr.n_chunks = n_chunks;
+        hdr.hidden_dim = hidden_dim;
+        hdr.state_bytes = state_bytes;
+        hdr.merkle_hi = key.hi;
+        hdr.merkle_lo = key.lo;
+        hdr.flags = flags;
+        hdr.reserved = 0;
+        hdr.header_crc = CoarseMerkleHasher::header_crc32(hdr);
+
+        const fs::path final_path = blob_path(key);
+        static std::atomic<uint64_t> tmp_seq{0};
+        const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+#ifndef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(::getpid());
+#else
+        const unsigned long pid = 0;
+#endif
+        const fs::path tmp_path = store_dir_ /
+            (key.hex_filename() + "." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp");
+
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                return false;
+            }
+            out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+            out.write(reinterpret_cast<const char *>(hidden_data), static_cast<std::streamsize>(hidden_bytes));
+            if (pad_bytes > 0) {
+                char zeros[kAlignBytes] = {};
+                out.write(zeros, static_cast<std::streamsize>(pad_bytes));
+            }
+            out.write(reinterpret_cast<const char *>(state_data), static_cast<std::streamsize>(state_bytes));
+            out.flush();
+            if (!out.good()) {
+                out.close();
+                fs::remove(tmp_path, ec);
+                return false;
+            }
+        }
+
+        fs::rename(tmp_path, final_path, ec);
+        if (ec) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        ++stats_.saves;
+        evict_lru_to_cap(final_path);
+        return true;
+    }
+
+    // Zero-copy mmap(PROT_READ, MAP_PRIVATE) + madvise(MADV_WILLNEED) restore.
+    // `state_consumer(const uint8_t * ptr, size_t len)` receives a direct pointer
+    // into the memory-mapped payload (e.g., to feed llama_state_seq_set_data).
+    template <typename StateConsumer>
+    bool load_with_callback(const CoarseMerkleKey & key, uint32_t expected_n_chunks,
+                            uint32_t expected_hidden_dim, uint32_t expected_flags,
+                            std::vector<float> & hidden_out, StateConsumer && state_consumer) {
+        const fs::path path = blob_path(key);
+        std::error_code ec;
+        if (!fs::exists(path, ec) || ec) {
+            ++stats_.misses;
+            return false;
+        }
+
+        const auto validate_and_consume = [&](const uint8_t * base, size_t file_size) -> bool {
+            if (file_size < sizeof(CoarseKvBlobHeader)) {
+                ++stats_.corruptions_rejected;
+                return false;
+            }
+            CoarseKvBlobHeader hdr{};
+            std::memcpy(&hdr, base, sizeof(hdr));
+            if (std::memcmp(hdr.magic, "PHKV", 4) != 0 ||
+                hdr.version != kFormatVersion ||
+                hdr.header_crc != CoarseMerkleHasher::header_crc32(hdr) ||
+                hdr.merkle_hi != key.hi || hdr.merkle_lo != key.lo ||
+                hdr.n_chunks != expected_n_chunks ||
+                hdr.hidden_dim != expected_hidden_dim ||
+                hdr.flags != expected_flags ||
+                hdr.state_bytes == 0) {
+                ++stats_.corruptions_rejected;
+                return false;
+            }
+            const size_t payload_offset = aligned_payload_offset(hdr.hidden_dim);
+            if (hdr.state_bytes > file_size || payload_offset > file_size - static_cast<size_t>(hdr.state_bytes) ||
+                payload_offset + static_cast<size_t>(hdr.state_bytes) != file_size) {
+                ++stats_.corruptions_rejected;
+                return false;
+            }
+            const uint8_t * hidden_ptr = base + sizeof(CoarseKvBlobHeader);
+            const size_t hidden_bytes = static_cast<size_t>(hdr.hidden_dim) * sizeof(float);
+            const uint8_t * state_ptr = base + payload_offset;
+            uint64_t computed = CoarseMerkleHasher::checksum64(hidden_ptr, hidden_bytes, 0x243f6a8885a308d3ULL);
+            computed = CoarseMerkleHasher::checksum64(state_ptr, static_cast<size_t>(hdr.state_bytes), computed);
+            if (computed != hdr.checksum) {
+                ++stats_.corruptions_rejected;
+                return false;
+            }
+            if (!state_consumer(state_ptr, static_cast<size_t>(hdr.state_bytes))) {
+                return false;
+            }
+            hidden_out.resize(hdr.hidden_dim);
+            std::memcpy(hidden_out.data(), hidden_ptr, hidden_bytes);
+            return true;
+        };
+
+        bool ok = false;
+#ifndef _WIN32
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            ++stats_.misses;
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(CoarseKvBlobHeader))) {
+            ::close(fd);
+            ++stats_.corruptions_rejected;
+            return false;
+        }
+        const size_t file_size = static_cast<size_t>(st.st_size);
+        void * mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped == MAP_FAILED) {
+            ::close(fd);
+            ++stats_.misses;
+            return false;
+        }
+        (void)::madvise(mapped, file_size, MADV_WILLNEED);
+        ok = validate_and_consume(static_cast<const uint8_t *>(mapped), file_size);
+        ::munmap(mapped, file_size);
+        ::close(fd);
+#else
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in) {
+            ++stats_.misses;
+            return false;
+        }
+        const auto sz = in.tellg();
+        if (sz < static_cast<std::streampos>(sizeof(CoarseKvBlobHeader))) {
+            ++stats_.corruptions_rejected;
+            return false;
+        }
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size()))) {
+            ++stats_.misses;
+            return false;
+        }
+        ok = validate_and_consume(buf.data(), buf.size());
+#endif
+        if (ok) {
+            ++stats_.hits;
+            fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+        }
+        return ok;
+    }
+
+    uint64_t total_stored_bytes() const {
+        std::error_code ec;
+        if (!fs::exists(store_dir_, ec) || ec) {
+            return 0;
+        }
+        uint64_t total = 0;
+        for (const auto & entry : fs::directory_iterator(store_dir_, ec)) {
+            if (ec) break;
+            if (entry.is_regular_file(ec) && entry.path().extension() == ".kvbin") {
+                total += static_cast<uint64_t>(entry.file_size(ec));
+            }
+        }
+        return total;
+    }
+
+    void evict_lru_to_cap(const fs::path & protected_path = {}) {
+        if (max_bytes_ == 0) {
+            return;
+        }
+        std::error_code ec;
+        if (!fs::exists(store_dir_, ec) || ec) {
+            return;
+        }
+        struct Entry {
+            fs::path path;
+            uint64_t size;
+            fs::file_time_type mtime;
+        };
+        std::vector<Entry> entries;
+        uint64_t total = 0;
+        for (const auto & item : fs::directory_iterator(store_dir_, ec)) {
+            if (ec) break;
+            if (!item.is_regular_file(ec) || item.path().extension() != ".kvbin") {
+                continue;
+            }
+            const uint64_t sz = static_cast<uint64_t>(item.file_size(ec));
+            if (ec) continue;
+            const auto mt = item.last_write_time(ec);
+            if (ec) continue;
+            total += sz;
+            entries.push_back({item.path(), sz, mt});
+        }
+        if (total <= max_bytes_) {
+            return;
+        }
+        std::sort(entries.begin(), entries.end(), [](const Entry & a, const Entry & b) {
+            if (a.mtime != b.mtime) return a.mtime < b.mtime;
+            return a.path.filename() < b.path.filename();
+        });
+        for (const auto & e : entries) {
+            if (total <= max_bytes_) break;
+            if (!protected_path.empty() && e.path == protected_path) continue;
+            if (fs::remove(e.path, ec) && !ec) {
+                total = total >= e.size ? (total - e.size) : 0;
+                ++stats_.evictions;
+            }
+        }
+    }
+
+private:
+    fs::path root_dir_;
+    std::string fingerprint_;
+    fs::path store_dir_;
+    uint64_t max_bytes_ = 0;
+    Stats stats_;
+};
+
+#ifndef PHOTON_ONLY_COARSE_KV_STORE
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -47,6 +456,9 @@ public:
                     "invalid learned PHOTON prompt alignment");
         }
         const auto sidecar_architecture = string_value("general.architecture");
+        sidecar_fingerprint = description.at("source_sha256").get<std::string>() +
+                              "_c" + std::to_string(chunk) + "_p" + std::to_string(prefix) +
+                              "_r" + std::to_string(rank);
         require((sidecar_architecture == "inkling2_photon" || sidecar_architecture == "photon_hiergen") &&
                     string_value("photon.source_sha256") == description.at("source_sha256") &&
                     uint_value("photon.training_steps") == description.at("training_steps") &&
@@ -192,6 +604,10 @@ public:
         return mtp_steps > 0;
     }
 
+    const std::string & fingerprint() const noexcept {
+        return sidecar_fingerprint;
+    }
+
     std::vector<float> predict_mtp(const std::vector<float> & hidden,
                                    const std::vector<float> & token_emb,
                                    int steps) const {
@@ -261,6 +677,7 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    std::string sidecar_fingerprint;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
@@ -607,7 +1024,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false, CoarseKvDiskStore * coarse_disk_cache = nullptr,
+                    bool ring_rollover = false) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -654,9 +1072,33 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
     int cached_tools_len = 0;
+    int ring_rollover_evictions = 0;
+    int ring_rollover_rebases = 0;
+    int coarse_restored_chunks = 0;
+    bool coarse_disk_hit = false;
+    std::vector<float> restored_coarse_hidden;
     const auto apply_parent = [&](bool rollover) {
         // Preserve static tools KV prefix across chunk rollovers instead of wiping & re-prefilling.
-        if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
+        if (rollover && ring_rollover) {
+            // Virtual-position seq_rm-only ring rollover: evict old window tokens without
+            // calling llama_memory_seq_add (zero Q8_0 RoPE shift drift), rebasing cleanly
+            // only when virt_pos + chunk exceeds max_virt_pos.
+            const auto rr = local.ring_rollover_kv(
+                cached_tools_len, local.position, static_cast<llama_pos>(chunk));
+            if (rr.rebased) {
+                ++ring_rollover_rebases;
+                local.reset();
+                cached_tools_len = 0;
+                if (!tools.empty()) {
+                    local.append(tools.data(), tools.size());
+                    cached_tools_len = static_cast<int>(tools.size());
+                }
+            } else {
+                if (rr.evicted) {
+                    ++ring_rollover_evictions;
+                }
+            }
+        } else if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
             // Static tools prefix [0, cached_tools_len) remains warm in KV cache.
         } else {
             local.reset();
@@ -670,7 +1112,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const bool has_header = hdr_stop > user_hdr_begin;
         bool moved_header = false;
         if (use_latent_prefix) {
-            const auto prefix_latents = hierarchy.condition(coarse.hidden());
+            const auto parent_hidden = (!rollover && coarse_disk_hit && coarse_restored_chunks == complete &&
+                                        !restored_coarse_hidden.empty())
+                ? restored_coarse_hidden
+                : coarse.hidden();
+            const auto prefix_latents = hierarchy.condition(parent_hidden);
             const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
                 [](const std::vector<float> & row) {
                     return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
@@ -715,13 +1161,61 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
 
     std::vector<std::vector<float>> latents;
     constexpr int prefill_batch = 128;
+    std::vector<CoarseMerkleKey> chunk_keys;
+    const uint32_t kv_flags = compact_kv ? 1u : 0u;
+    const uint32_t hidden_width = static_cast<uint32_t>(llama_model_n_embd_inp(model));
+    if (coarse_disk_cache && complete > 0) {
+        chunk_keys.reserve(static_cast<size_t>(complete));
+        CoarseMerkleHasher hasher(hierarchy.fingerprint(), static_cast<uint32_t>(chunk), kv_flags);
+        for (int offset = 0, i = 0; offset < archive; ++i) {
+            const int count = (i == 0 && partial) ? partial : chunk;
+            chunk_keys.push_back(hasher.extend_chunk(prompt.data() + offset, static_cast<size_t>(count)));
+            offset += count;
+        }
+        for (int prefix_chunks = complete; prefix_chunks >= 1; --prefix_chunks) {
+            const bool loaded = coarse_disk_cache->load_with_callback(
+                chunk_keys[static_cast<size_t>(prefix_chunks - 1)],
+                static_cast<uint32_t>(prefix_chunks),
+                hidden_width,
+                kv_flags,
+                restored_coarse_hidden,
+                [&](const uint8_t * state_ptr, size_t state_len) {
+                    return coarse.restore_sequence_state(state_ptr, state_len, static_cast<llama_pos>(prefix_chunks));
+                });
+            if (loaded) {
+                coarse_restored_chunks = prefix_chunks;
+                coarse_disk_hit = true;
+                break;
+            }
+        }
+    }
     for (int offset = 0, i = 0; offset < archive; ++i) {
         const int count = (i == 0 && partial) ? partial : chunk;
+        if (i < coarse_restored_chunks) {
+            offset += count;
+            continue;
+        }
         latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
         offset += count;
         if (i + 1 == complete || latents.size() == prefill_batch) {
             coarse.prefill_latents(latents, i + 1 == complete);
             latents.clear();
+        }
+    }
+    if (coarse_disk_cache && complete > 0 && coarse_restored_chunks < complete) {
+        const auto state_blob = coarse.save_sequence_state(0);
+        if (!state_blob.empty()) {
+            const auto coarse_h = coarse.hidden();
+            if (coarse_h.size() == static_cast<size_t>(hidden_width)) {
+                coarse_disk_cache->save(
+                    chunk_keys[static_cast<size_t>(complete - 1)],
+                    static_cast<uint32_t>(complete),
+                    coarse_h.data(),
+                    hidden_width,
+                    state_blob.data(),
+                    static_cast<uint64_t>(state_blob.size()),
+                    kv_flags);
+            }
         }
     }
     if (complete > 0) {
@@ -740,7 +1234,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     bool in_text = true;
     bool stopped = false;
     double teacher_nll = 0;
-    int local_peak = local.position;
+    int local_peak = ring_rollover ? static_cast<int>(local.live_positions(cached_tools_len))
+                                   : static_cast<int>(local.position);
     int mtp_drafted = 0;
     int mtp_accepted = 0;
     int mtp_verify_batches = 0;
@@ -787,7 +1282,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             } else {
                 local.step(token);
             }
-            local_peak = std::max(local_peak, static_cast<int>(local.position));
+            local_peak = std::max(local_peak, ring_rollover ? static_cast<int>(local.live_positions(cached_tools_len)) : static_cast<int>(local.position));
         }
     } else {
         const int vocabulary = llama_vocab_n_tokens(vocab);
@@ -831,7 +1326,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 if (!current.empty()) {
                     local.append(current.data(), static_cast<int>(current.size()));
                 }
-                local_peak = std::max(local_peak, static_cast<int>(local.position));
+                local_peak = std::max(local_peak, ring_rollover ? static_cast<int>(local.live_positions(cached_tools_len)) : static_cast<int>(local.position));
                 token = sample_next();
                 pending_hidden = local.hidden();
                 sampled_last = Clock::now();
@@ -849,7 +1344,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 : std::min({hierarchy.mtp_steps, remaining_budget - 1, room_before_rollover, room_in_bound});
             if (k <= 0) {
                 local.step(token);
-                local_peak = std::max(local_peak, static_cast<int>(local.position));
+                local_peak = std::max(local_peak, ring_rollover ? static_cast<int>(local.live_positions(cached_tools_len)) : static_cast<int>(local.position));
                 token = sample_next();
                 pending_hidden = local.hidden();
                 sampled_last = Clock::now();
@@ -882,7 +1377,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
 
             const llama_pos pos_before = local.position;
             const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
-            local_peak = std::max(local_peak, static_cast<int>(local.position));
+            local_peak = std::max(local_peak, ring_rollover ? static_cast<int>(local.live_positions(cached_tools_len)) : static_cast<int>(local.position));
             ++mtp_verify_batches;
             mtp_drafted += k;
 
@@ -984,9 +1479,18 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["header_first_rebuilds"] = header_first_rebuilds;
         result["header_first_ids"] = header_first_ids;
     }
+    if (coarse_disk_cache) {
+        result["coarse_disk_cache_hit"] = coarse_disk_hit;
+        result["coarse_disk_cache_chunks_restored"] = coarse_restored_chunks;
+    }
+    if (ring_rollover) {
+        result["ring_rollover_evictions"] = ring_rollover_evictions;
+        result["ring_rollover_rebases"] = ring_rollover_rebases;
+    }
     if (teacher) {
         result["teacher_nll"] = teacher_nll;
         result["teacher_latent_rows_peak"] = teacher_latent_rows_peak;
     }
     return result;
 }
+#endif  // PHOTON_ONLY_COARSE_KV_STORE

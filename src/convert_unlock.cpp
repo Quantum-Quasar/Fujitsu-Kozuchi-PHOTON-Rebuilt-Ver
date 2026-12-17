@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -656,11 +658,16 @@ public:
         batch.reset(llama_batch_ext_init(ctx.get()));
         require(bool(batch), "could not allocate Inkling batch");
         batch_size = params.n_batch;
+        const int32_t n_ctx_train = llama_model_n_ctx_train(model);
+        max_virt_pos = std::max<llama_pos>(
+            n_ctx_train > 0 ? static_cast<llama_pos>(n_ctx_train) : static_cast<llama_pos>(limit),
+            static_cast<llama_pos>(limit));
     }
 
     void reset() {
         llama_memory_clear(llama_get_memory(ctx.get()), false);
         position = 0;
+        window_start = 0;
     }
 
     void synchronize() {
@@ -785,11 +792,92 @@ public:
         return rows;
     }
 
+    struct RingRolloverResult {
+        bool rebased = false;
+        bool evicted = false;
+        llama_pos evicted_from = 0;
+        llama_pos evicted_to = 0;
+        llama_pos live_tokens = 0;
+        llama_pos virt_pos = 0;
+    };
+
     bool discard_after(llama_pos first_rejected) {
         if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, first_rejected, -1)) {
             return false;
         }
         position = first_rejected;
+        if (window_start > position) {
+            window_start = position;
+        }
+        return true;
+    }
+
+    // Virtual-position seq_rm-only ring rollover with RoPE drift guard.
+    // Reclaims freed KV cells in [max(keep_prefix_end, window_start), evict_end)
+    // via llama_memory_seq_rm WITHOUT calling llama_memory_seq_add, so surviving
+    // Q8_0 keys stay at their original RoPE positions with zero repeated
+    // dequantize/rotate/requantize drift. Signals rebased=true only when
+    // virt_pos + incoming_chunk exceeds max_virtual_pos (or seq_rm fails).
+    RingRolloverResult ring_rollover_kv(llama_pos keep_prefix_end, llama_pos evict_end,
+                                        llama_pos incoming_chunk, llama_pos max_virtual_pos = 0) {
+        RingRolloverResult res;
+        res.virt_pos = position;
+        const llama_pos effective_max = max_virtual_pos > 0 ? max_virtual_pos : max_virt_pos;
+        if (incoming_chunk < 0) {
+            incoming_chunk = 0;
+        }
+        if (effective_max > 0 && position + incoming_chunk > effective_max) {
+            res.rebased = true;
+            return res;
+        }
+        const llama_pos clamped_prefix = std::max<llama_pos>(0, keep_prefix_end);
+        const llama_pos evict_begin = std::max(clamped_prefix, window_start);
+        const llama_pos clamped_end = std::min(evict_end, position);
+        if (clamped_end > evict_begin) {
+            if (!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, evict_begin, clamped_end)) {
+                res.rebased = true;
+                return res;
+            }
+            window_start = clamped_end;
+            res.evicted = true;
+            res.evicted_from = evict_begin;
+            res.evicted_to = clamped_end;
+        }
+        res.live_tokens = live_positions(clamped_prefix);
+        return res;
+    }
+
+    llama_pos live_positions(llama_pos keep_prefix_end = 0) const {
+        const llama_pos clamped_prefix = std::max<llama_pos>(0, std::min(keep_prefix_end, position));
+        const llama_pos tail_start = std::max(clamped_prefix, window_start);
+        return clamped_prefix + std::max<llama_pos>(0, position - tail_start);
+    }
+
+    std::vector<uint8_t> save_sequence_state(llama_seq_id seq_id = 0) const {
+        const size_t expected = llama_state_seq_get_size(ctx.get(), seq_id);
+        if (expected == 0) {
+            return {};
+        }
+        std::vector<uint8_t> buffer(expected);
+        const size_t written = llama_state_seq_get_data(ctx.get(), buffer.data(), buffer.size(), seq_id);
+        if (written == 0) {
+            return {};
+        }
+        buffer.resize(written);
+        return buffer;
+    }
+
+    bool restore_sequence_state(const uint8_t * src, size_t size, llama_pos restored_position,
+                                llama_seq_id dest_seq_id = 0) {
+        if (!src || size == 0 || restored_position < 0) {
+            return false;
+        }
+        const size_t read_bytes = llama_state_seq_set_data(ctx.get(), src, size, dest_seq_id);
+        if (read_bytes == 0) {
+            return false;
+        }
+        position = restored_position;
+        window_start = 0;
         return true;
     }
 
@@ -886,6 +974,8 @@ public:
     }
 
     llama_pos position = 0;
+    llama_pos window_start = 0;
+    llama_pos max_virt_pos = 0;
     bool fast_prefill = false;
 
 private:
