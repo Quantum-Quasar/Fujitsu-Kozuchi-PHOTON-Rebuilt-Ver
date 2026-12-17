@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_fp16_lowbit_kernels.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -129,51 +131,108 @@ public:
         const bool has_salience = !salience.empty();
         const int heads = has_salience ? salience_heads : 1;
         const int slice = width / heads;
-        std::vector<float> logits(count), mean(width, 0.0f);
-        for (int h = 0; h < heads; ++h) {
-            const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
-            float maximum = -std::numeric_limits<float>::infinity();
-            for (int i = 0; i < count; ++i) {
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-                const float dot = sal ? std::inner_product(sal, sal + width, row, 0.0f) : 0.0f;
-                logits[i] = log_chunk_weights[pad + i] + dot / salience_scale;
-                maximum = std::max(maximum, logits[i]);
-            }
-            float sum = 0.0f;
-            for (int i = 0; i < count; ++i) {
-                const float weight = std::exp(logits[i] - maximum);
-                sum += weight;
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+        std::vector<float> mean(width, 0.0f);
+        if (use_fp16_sidecar_) {
+            photon_fp16::fp16_salience_pool(
+                flat_rows.data(),
+                has_salience ? salience_fp16_.data() : nullptr,
+                log_chunk_weights.data(),
+                count, width, heads, pad, salience_scale, mean.data());
+        } else {
+            std::vector<float> logits(count);
+            for (int h = 0; h < heads; ++h) {
+                const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int i = 0; i < count; ++i) {
+                    const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+                    const float dot = sal ? std::inner_product(sal, sal + width, row, 0.0f) : 0.0f;
+                    logits[i] = log_chunk_weights[pad + i] + dot / salience_scale;
+                    maximum = std::max(maximum, logits[i]);
+                }
+                float sum = 0.0f;
+                for (int i = 0; i < count; ++i) {
+                    const float weight = std::exp(logits[i] - maximum);
+                    sum += weight;
+                    const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
+                    for (int j = h * slice; j < (h + 1) * slice; ++j) {
+                        mean[j] += row[j] * weight;
+                    }
+                }
                 for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                    mean[j] += row[j] * weight;
+                    mean[j] /= sum;
                 }
             }
-            for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                mean[j] /= sum;
-            }
         }
-        auto hidden = multiply(chunk_down, pooled);
+        std::vector<float> hidden;
+        if (use_fp16_sidecar_) {
+            hidden.resize(static_cast<size_t>(rank));
+            photon_fp16::fp16_gemv_row(chunk_down_fp16_, pooled.data(), hidden.data());
+        } else if (use_sparse24_sidecar_) {
+            hidden.resize(static_cast<size_t>(rank));
+            chunk_down_s24_.gemv(pooled.data(), hidden.data());
+        } else if (use_hybrid16x_sidecar_) {
+            hidden.resize(static_cast<size_t>(rank));
+            chunk_down_bin2_.gemv(pooled.data(), hidden.data());
+        } else {
+            hidden = multiply(chunk_down, pooled);
+        }
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto delta = multiply(chunk_up, hidden);
-        for (int i = 0; i < width; ++i) {
-            mean[i] += delta[i];
+        if (use_fp16_sidecar_) {
+            photon_fp16::fp16_gemv_col_axpy(chunk_up_fp16_, hidden.data(), mean.data(), 1.0f, true);
+        } else if (use_sparse24_sidecar_) {
+            std::vector<float> delta(static_cast<size_t>(width));
+            chunk_up_s24_.gemv(hidden.data(), delta.data());
+            for (int i = 0; i < width; ++i) {
+                mean[i] += delta[i];
+            }
+        } else if (use_hybrid16x_sidecar_) {
+            chunk_up_tl1_.gemv(hidden.data(), mean.data(), 1.0f, true);
+        } else {
+            const auto delta = multiply(chunk_up, hidden);
+            for (int i = 0; i < width; ++i) {
+                mean[i] += delta[i];
+            }
         }
         return normalize(std::move(mean), scale);
     }
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
-        auto hidden = multiply(converter_down, parent);
+        std::vector<float> hidden;
+        if (use_fp16_sidecar_) {
+            hidden.resize(static_cast<size_t>(rank));
+            photon_fp16::fp16_gemv_row(converter_down_fp16_, parent.data(), hidden.data());
+        } else if (use_sparse24_sidecar_) {
+            hidden.resize(static_cast<size_t>(rank));
+            converter_down_s24_.gemv(parent.data(), hidden.data());
+        } else if (use_hybrid16x_sidecar_) {
+            hidden.resize(static_cast<size_t>(rank));
+            converter_down_bin2_.gemv(parent.data(), hidden.data());
+        } else {
+            hidden = multiply(converter_down, parent);
+        }
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto expanded = multiply(converter_up, hidden);
+        std::vector<float> expanded;
+        if (use_fp16_sidecar_) {
+            expanded.resize(static_cast<size_t>(prefix) * width);
+            photon_fp16::fp16_gemv_col_axpy(converter_up_fp16_, hidden.data(), expanded.data());
+        } else if (use_sparse24_sidecar_) {
+            expanded.resize(static_cast<size_t>(prefix) * width);
+            converter_up_s24_.gemv(hidden.data(), expanded.data());
+        } else if (use_hybrid16x_sidecar_) {
+            expanded.resize(static_cast<size_t>(prefix) * width);
+            converter_up_tl1_.gemv(hidden.data(), expanded.data());
+        } else {
+            expanded = multiply(converter_up, hidden);
+        }
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
@@ -206,18 +265,108 @@ public:
             input[i] = hidden[i] / hidden_rms;
             input[width + i] = token_emb[i] / emb_rms;
         }
-        auto latent = multiply(mtp_down, input);
+        std::vector<float> latent;
+        if (use_fp16_sidecar_) {
+            latent.resize(static_cast<size_t>(mtp_rank));
+            photon_fp16::fp16_gemv_row(mtp_down_fp16_, input.data(), latent.data());
+        } else if (use_sparse24_sidecar_) {
+            latent.resize(static_cast<size_t>(mtp_rank));
+            mtp_down_s24_.gemv(input.data(), latent.data());
+        } else if (use_hybrid16x_sidecar_) {
+            latent.resize(static_cast<size_t>(mtp_rank));
+            mtp_down_bin2_.gemv(input.data(), latent.data());
+        } else {
+            latent = multiply(mtp_down, input);
+        }
         for (float & value : latent) {
             value = silu(value);
         }
         std::vector<float> states(static_cast<size_t>(steps) * width);
-        for (int row = 0; row < steps * width; ++row) {
-            states[row] = hidden_rms * std::inner_product(
-                latent.begin(), latent.end(),
-                mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
+        if (use_fp16_sidecar_) {
+            photon_fp16::fp16_gemv_col_axpy_rows(
+                mtp_up_fp16_, latent.data(), states.data(), steps * width, hidden_rms, false);
+        } else if (use_sparse24_sidecar_) {
+            std::vector<float> all_states(static_cast<size_t>(mtp_steps) * width);
+            mtp_up_s24_.gemv(latent.data(), all_states.data());
+            for (int row = 0; row < steps * width; ++row) {
+                states[static_cast<size_t>(row)] = hidden_rms * all_states[static_cast<size_t>(row)];
+            }
+        } else if (use_hybrid16x_sidecar_) {
+            mtp_up_tl1_.gemv_rows(latent.data(), states.data(), steps * width, hidden_rms, false);
+        } else {
+            for (int row = 0; row < steps * width; ++row) {
+                states[row] = hidden_rms * std::inner_product(
+                    latent.begin(), latent.end(),
+                    mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
+            }
         }
         return states;
     }
+
+    // Opt-in Round 14 sidecar acceleration hooks (default FP32 path unchanged).
+    void enable_fp16_sidecar(bool enable = true) {
+        use_fp16_sidecar_ = enable;
+        if (!enable) return;
+        use_sparse24_sidecar_ = false;
+        use_hybrid16x_sidecar_ = false;
+        chunk_down_fp16_.pack(chunk_down.data(), rank, groups * width);
+        chunk_up_fp16_.pack(chunk_up.data(), width, rank);
+        converter_down_fp16_.pack(converter_down.data(), rank, width);
+        converter_up_fp16_.pack(converter_up.data(), prefix * width, rank);
+        if (!salience.empty()) {
+            const int width_pad = ((width + 31) / 32) * 32;
+            salience_fp16_.assign(static_cast<size_t>(salience_heads) * width_pad, 0);
+            for (int h = 0; h < salience_heads; ++h) {
+                photon_fp16::f32_to_f16_vec(
+                    salience.data() + static_cast<size_t>(h) * width,
+                    salience_fp16_.data() + static_cast<size_t>(h) * width_pad,
+                    width, width_pad);
+            }
+        }
+        if (mtp_steps > 0) {
+            mtp_down_fp16_.pack(mtp_down.data(), mtp_rank, 2 * width);
+            mtp_up_fp16_.pack(mtp_up.data(), mtp_steps * width, mtp_rank);
+        }
+    }
+
+    bool fp16_sidecar_enabled() const { return use_fp16_sidecar_; }
+
+    void enable_sparse24_sidecar(bool enable = true,
+                                 const float * chunk_act_norms = nullptr,
+                                 const float * conv_act_norms = nullptr,
+                                 const float * mtp_act_norms = nullptr) {
+        use_sparse24_sidecar_ = enable;
+        if (!enable) return;
+        use_fp16_sidecar_ = false;
+        use_hybrid16x_sidecar_ = false;
+        chunk_down_s24_.pack_wanda(chunk_down.data(), rank, groups * width, chunk_act_norms);
+        chunk_up_s24_.pack_wanda(chunk_up.data(), width, rank, nullptr);
+        converter_down_s24_.pack_wanda(converter_down.data(), rank, width, conv_act_norms);
+        converter_up_s24_.pack_wanda(converter_up.data(), prefix * width, rank, nullptr);
+        if (mtp_steps > 0) {
+            mtp_down_s24_.pack_wanda(mtp_down.data(), mtp_rank, 2 * width, mtp_act_norms);
+            mtp_up_s24_.pack_wanda(mtp_up.data(), mtp_steps * width, mtp_rank, nullptr);
+        }
+    }
+
+    bool sparse24_sidecar_enabled() const { return use_sparse24_sidecar_; }
+
+    void enable_hybrid16x_sidecar(bool enable = true, bool use_fwht = true) {
+        use_hybrid16x_sidecar_ = enable;
+        if (!enable) return;
+        use_fp16_sidecar_ = false;
+        use_sparse24_sidecar_ = false;
+        chunk_down_bin2_.pack(chunk_down.data(), rank, groups * width, use_fwht);
+        chunk_up_tl1_.pack(chunk_up.data(), width, rank);
+        converter_down_bin2_.pack(converter_down.data(), rank, width, use_fwht);
+        converter_up_tl1_.pack(converter_up.data(), prefix * width, rank);
+        if (mtp_steps > 0) {
+            mtp_down_bin2_.pack(mtp_down.data(), mtp_rank, 2 * width, use_fwht);
+            mtp_up_tl1_.pack(mtp_up.data(), mtp_steps * width, mtp_rank);
+        }
+    }
+
+    bool hybrid16x_sidecar_enabled() const { return use_hybrid16x_sidecar_; }
 
     int chunk = 0;
     int prefix = 0;
@@ -261,6 +410,17 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+
+    bool use_fp16_sidecar_ = false;
+    bool use_sparse24_sidecar_ = false;
+    bool use_hybrid16x_sidecar_ = false;
+    photon_fp16::Fp16RowMatrix chunk_down_fp16_, converter_down_fp16_, mtp_down_fp16_;
+    photon_fp16::Fp16ColMatrix chunk_up_fp16_, converter_up_fp16_, mtp_up_fp16_;
+    photon_fp16::AlignedBuffer<uint16_t> salience_fp16_;
+    photon_fp16::Sparse24ExpandFP16 chunk_down_s24_, chunk_up_s24_, converter_down_s24_, converter_up_s24_;
+    photon_fp16::Sparse24ExpandFP16 mtp_down_s24_, mtp_up_s24_;
+    photon_fp16::BinaryResidual2PlaneFP16 chunk_down_bin2_, converter_down_bin2_, mtp_down_bin2_;
+    photon_fp16::TernaryTL1LUT9Matrix chunk_up_tl1_, converter_up_tl1_, mtp_up_tl1_;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
