@@ -8,12 +8,21 @@ from pathlib import Path
 from photon_adapter.data import load_jsonl, split_prompt_sets
 
 
-def tokenize_transformers(gguf: Path, rows: list[dict], maximum: int, chunk: int) -> list[dict]:
-    from transformers import AutoTokenizer
+def tokenize_transformers(gguf: Path, rows: list[dict], maximum: int, chunk: int,
+                          tokenizer=None) -> tuple[list[dict], object]:
+    if tokenizer is None:
+        from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        str(gguf.parent), gguf_file=gguf.name, local_files_only=True,
-    )
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(gguf.parent), gguf_file=gguf.name, local_files_only=True,
+        )
+    len_cache: dict[int, int] = getattr(tokenizer, "_photon_decoded_len_cache", None)
+    if len_cache is None:
+        len_cache = {}
+        try:
+            setattr(tokenizer, "_photon_decoded_len_cache", len_cache)
+        except Exception:
+            pass
     encoded = []
     for row in rows:
         response_ids = tokenizer.encode(row["response"], add_special_tokens=False)
@@ -32,7 +41,9 @@ def tokenize_transformers(gguf: Path, rows: list[dict], maximum: int, chunk: int
                     f"example exceeds max_tokens={maximum}; got total={total}"
                 )
             fact_lines = list(row.get("fact_lines") or [])
-            fact_spans = _fact_token_spans(tokenizer, row["document"], document_ids, fact_lines)
+            fact_spans = _fact_token_spans(
+                tokenizer, row["document"], document_ids, fact_lines, len_cache=len_cache,
+            )
             encoded.append({
                 "document_ids": document_ids,
                 "question_ids": question_ids,
@@ -63,7 +74,9 @@ def tokenize_transformers(gguf: Path, rows: list[dict], maximum: int, chunk: int
     return encoded, tokenizer
 
 
-def _fact_token_spans(tokenizer, document: str, document_ids: list[int], fact_lines: list[str]) -> list[list[int]]:
+def _fact_token_spans(tokenizer, document: str, document_ids: list[int],
+                      fact_lines: list[str],
+                      len_cache: dict[int, int] | None = None) -> list[list[int]]:
     """Map fact_lines to approximate [start, end) token spans inside document_ids."""
     spans: list[list[int]] = []
     if not fact_lines or not document_ids:
@@ -71,14 +84,28 @@ def _fact_token_spans(tokenizer, document: str, document_ids: list[int], fact_li
 
     n = len(document_ids)
     # Fast path: O(N) cumulative single-token decoded lengths + O(log N) bisect per fact.
-    # Verify exact additivity against the full decode; fall back to prefix binary search if
-    # the tokenizer strips/merges characters across token boundaries.
+    # Cache tid -> decoded_len across calls on the same tokenizer to avoid repeated
+    # single-token decode calls on recurring vocabulary IDs.
+    if len_cache is None:
+        len_cache = getattr(tokenizer, "_photon_decoded_len_cache", None)
+        if len_cache is None:
+            len_cache = {}
+            try:
+                setattr(tokenizer, "_photon_decoded_len_cache", len_cache)
+            except Exception:
+                pass
+    decode = tokenizer.decode
     cum = [0] * (n + 1)
     acc = 0
     for idx, tid in enumerate(document_ids, 1):
-        acc += len(tokenizer.decode([tid], skip_special_tokens=True))
+        tlen = len_cache.get(tid)
+        if tlen is None:
+            tlen = len(decode([tid], skip_special_tokens=True))
+            if len(len_cache) < 262144:
+                len_cache[tid] = tlen
+        acc += tlen
         cum[idx] = acc
-    full_len = len(tokenizer.decode(document_ids, skip_special_tokens=True))
+    full_len = len(decode(document_ids, skip_special_tokens=True))
     use_fast = (acc == full_len)
 
     for line in fact_lines:
@@ -96,7 +123,7 @@ def _fact_token_spans(tokenizer, document: str, document_ids: list[int], fact_li
             lo, hi = 0, n
             while lo < hi:
                 mid = (lo + hi) // 2
-                prefix = tokenizer.decode(document_ids[:mid], skip_special_tokens=True)
+                prefix = decode(document_ids[:mid], skip_special_tokens=True)
                 if len(prefix) < char_end:
                     lo = mid + 1
                 else:
@@ -105,7 +132,7 @@ def _fact_token_spans(tokenizer, document: str, document_ids: list[int], fact_li
             lo, hi = 0, end_tok
             while lo < hi:
                 mid = (lo + hi) // 2
-                prefix = tokenizer.decode(document_ids[:mid], skip_special_tokens=True)
+                prefix = decode(document_ids[:mid], skip_special_tokens=True)
                 if len(prefix) <= char_start:
                     lo = mid + 1
                 else:

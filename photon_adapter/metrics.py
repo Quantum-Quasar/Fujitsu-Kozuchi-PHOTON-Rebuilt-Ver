@@ -4,20 +4,25 @@ from __future__ import annotations
 import re
 from collections import Counter
 
+_WS = re.compile(r"\s+")
+_FIELD = re.compile(r"(CODE|AGENT|CITY|DAY)=([^;]+)")
+_INTEGER = re.compile(r"[+\-]?[0-9]+")
+# Capture a whole numeric expression (not a substring of an identifier,
+# decimal, or thousands-formatted number).
+_NUMERIC_RUN = re.compile(r"(?<![\w+\-.,])[+\-]?[0-9]+(?:[.,][0-9]+)*(?!\w|[.,][0-9])")
+
 
 def normalize_text(text: str) -> str:
-    text = text.strip().lower()
-    text = re.sub(r"\s+", " ", text)
-    return text
+    return _WS.sub(" ", text.strip().lower())
 
 
 def exact_match(pred: str, gold: str) -> float:
     return 1.0 if normalize_text(pred) == normalize_text(gold) else 0.0
 
 
-def token_f1(pred: str, gold: str) -> float:
-    pred_toks = normalize_text(pred).split()
-    gold_toks = normalize_text(gold).split()
+def _token_f1_norm(norm_pred: str, norm_gold: str) -> float:
+    pred_toks = norm_pred.split()
+    gold_toks = norm_gold.split()
     if not pred_toks and not gold_toks:
         return 1.0
     if not pred_toks or not gold_toks:
@@ -31,56 +36,75 @@ def token_f1(pred: str, gold: str) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
+def token_f1(pred: str, gold: str) -> float:
+    return _token_f1_norm(normalize_text(pred), normalize_text(gold))
+
+
+def _digit_em_norm(norm_pred: str, norm_gold: str, gold_is_int: bool) -> float:
+    if not gold_is_int:
+        return 1.0 if norm_pred == norm_gold else 0.0
+    return float(_NUMERIC_RUN.findall(norm_pred) == [norm_gold])
+
+
 def contains_gold(pred: str, gold: str) -> float:
     """1 if normalized gold appears as a substring of pred (partial fact hit)."""
     g = normalize_text(gold)
     if not g:
         return 0.0
+    p = normalize_text(pred)
     if _INTEGER.fullmatch(g):
-        return digit_em(pred, gold)
-    return 1.0 if g in normalize_text(pred) else 0.0
-
-
-_INTEGER = re.compile(r"[+\-]?[0-9]+")
-# Capture a whole numeric expression (not a substring of an identifier,
-# decimal, or thousands-formatted number).
-_NUMERIC_RUN = re.compile(r"(?<![\w+\-.,])[+\-]?[0-9]+(?:[.,][0-9]+)*(?!\w|[.,][0-9])")
+        return float(_NUMERIC_RUN.findall(p) == [g])
+    return 1.0 if g in p else 0.0
 
 
 def digit_em(pred: str, gold: str) -> float:
     """A short numeric answer must contain exactly one matching whole number."""
     expected = normalize_text(gold)
-    if not _INTEGER.fullmatch(expected):
-        return exact_match(pred, gold)
-    return float(_NUMERIC_RUN.findall(normalize_text(pred)) == [expected])
+    return _digit_em_norm(normalize_text(pred), expected, bool(_INTEGER.fullmatch(expected)))
 
 
-def field_em(pred: str, gold: str) -> dict[str, float]:
-    """Parse CODE=/AGENT=/CITY=/DAY= style recon answers when present."""
-    pattern = re.compile(r"(CODE|AGENT|CITY|DAY)=([^;]+)")
-    pred_map = {k.upper(): v.strip() for k, v in pattern.findall(pred)}
-    gold_map = {k.upper(): v.strip() for k, v in pattern.findall(gold)}
-    if not gold_map:
-        return {"full_em": exact_match(pred, gold)}
+def _field_em_with_norm(pred: str, gold: str, full_em: float) -> dict[str, float]:
+    gold_matches = _FIELD.findall(gold)
+    if not gold_matches:
+        return {"full_em": full_em}
+    gold_map = {k.upper(): v.strip() for k, v in gold_matches}
+    pred_map = {k.upper(): v.strip() for k, v in _FIELD.findall(pred)}
     keys = sorted(gold_map)
-    hits = [exact_match(pred_map.get(k, ""), gold_map[k]) for k in keys]
+    hits = [
+        1.0 if normalize_text(pred_map.get(k, "")) == normalize_text(gold_map[k]) else 0.0
+        for k in keys
+    ]
     return {
-        "full_em": exact_match(pred, gold),
+        "full_em": full_em,
         "field_em_mean": sum(hits) / len(hits),
         **{f"em_{k.lower()}": hits[i] for i, k in enumerate(keys)},
     }
 
 
+def field_em(pred: str, gold: str) -> dict[str, float]:
+    """Parse CODE=/AGENT=/CITY=/DAY= style recon answers when present."""
+    return _field_em_with_norm(pred, gold, exact_match(pred, gold))
+
+
 def fact_recall_scores(pred: str, gold: str) -> dict[str, float]:
     """Primary greedy-fact bundle used to rank compression / injector recipes."""
-    fields = field_em(pred, gold)
-    em = exact_match(pred, gold)
-    f1 = token_f1(pred, gold)
-    contain = contains_gold(pred, gold)
-    digits = digit_em(pred, gold)
-    if _INTEGER.fullmatch(normalize_text(gold)) and not digits:
+    norm_pred = normalize_text(pred)
+    norm_gold = normalize_text(gold)
+    em = 1.0 if norm_pred == norm_gold else 0.0
+    gold_is_int = bool(_INTEGER.fullmatch(norm_gold))
+    fields = _field_em_with_norm(pred, gold, em)
+    digits = _digit_em_norm(norm_pred, norm_gold, gold_is_int)
+    if not norm_gold:
+        contain = 0.0
+    elif gold_is_int:
+        contain = digits
+    else:
+        contain = 1.0 if norm_gold in norm_pred else 0.0
+    if gold_is_int and not digits:
         # A wrong/ambiguous integer is not partial credit for text overlap.
         f1 = 0.0
+    else:
+        f1 = _token_f1_norm(norm_pred, norm_gold)
     field_mean = float(fields.get("field_em_mean", em))
     # Soft primary: EM dominates, then field/digit/contains/F1 for partial credit.
     primary = (

@@ -1,5 +1,152 @@
 #pragma once
 
+
+// Exact orthogonal Kronecker-Hadamard Transform (KHT = Q_m kron H_{2^k}).
+// For d = 2304 = 9 * 256, combines an 8-stage in-place normalized FWHT H_256
+// with an exact 9x9 orthogonal DCT-II matrix Q_9 for full-rank O(d (log2(2^k) + m))
+// conditioning without dense d x d matmuls.
+static inline void fwht_inplace(float * data, int n2) {
+    for (int len = 1; len < n2; len <<= 1) {
+        const int step = len << 1;
+        for (int i = 0; i < n2; i += step) {
+            float * a = data + i;
+            float * b = a + len;
+            for (int j = 0; j < len; ++j) {
+                const float u = a[j];
+                const float v = b[j];
+                a[j] = u + v;
+                b[j] = u - v;
+            }
+        }
+    }
+    if (n2 > 1) {
+        const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(n2));
+        for (int i = 0; i < n2; ++i) {
+            data[i] *= inv_sqrt;
+        }
+    }
+}
+
+static inline const std::array<float, 81> & kht_dct2_q9() {
+    static const std::array<float, 81> q9 = []() {
+        std::array<float, 81> mat{};
+        constexpr double pi = 3.14159265358979323846;
+        for (int r = 0; r < 9; ++r) {
+            const double alpha = (r == 0) ? std::sqrt(1.0 / 9.0) : std::sqrt(2.0 / 9.0);
+            for (int c = 0; c < 9; ++c) {
+                mat[static_cast<size_t>(r) * 9 + c] = static_cast<float>(
+                    alpha * std::cos(pi * (2.0 * c + 1.0) * r / 18.0));
+            }
+        }
+        return mat;
+    }();
+    return q9;
+}
+
+static inline std::vector<float> kht_dct2_general(int m) {
+    std::vector<float> mat(static_cast<size_t>(m) * m);
+    constexpr double pi = 3.14159265358979323846;
+    for (int r = 0; r < m; ++r) {
+        const double alpha = (r == 0) ? std::sqrt(1.0 / m) : std::sqrt(2.0 / m);
+        for (int c = 0; c < m; ++c) {
+            mat[static_cast<size_t>(r) * m + c] = static_cast<float>(
+                alpha * std::cos(pi * (2.0 * c + 1.0) * r / (2.0 * m)));
+        }
+    }
+    return mat;
+}
+
+static inline void kht_forward(float * data, int d) {
+    if (d <= 1) {
+        return;
+    }
+    const int n2 = d & -d;
+    const int m = d / n2;
+    for (int r = 0; r < m; ++r) {
+        fwht_inplace(data + static_cast<size_t>(r) * n2, n2);
+    }
+    if (m == 1) {
+        return;
+    }
+    if (m == 9 && n2 == 256) {
+        const auto & q9 = kht_dct2_q9();
+        float tmp[2304];
+        for (int r = 0; r < 9; ++r) {
+            float * dst = tmp + r * 256;
+            const float q0 = q9[static_cast<size_t>(r) * 9];
+            for (int c = 0; c < 256; ++c) {
+                dst[c] = q0 * data[c];
+            }
+            for (int s = 1; s < 9; ++s) {
+                const float qrs = q9[static_cast<size_t>(r) * 9 + s];
+                const float * src = data + s * 256;
+                for (int c = 0; c < 256; ++c) {
+                    dst[c] += qrs * src[c];
+                }
+            }
+        }
+        std::memcpy(data, tmp, sizeof(tmp));
+        return;
+    }
+    const auto qm = kht_dct2_general(m);
+    std::vector<float> tmp(static_cast<size_t>(d), 0.0f);
+    for (int r = 0; r < m; ++r) {
+        float * dst = tmp.data() + static_cast<size_t>(r) * n2;
+        for (int s = 0; s < m; ++s) {
+            const float qrs = qm[static_cast<size_t>(r) * m + s];
+            const float * src = data + static_cast<size_t>(s) * n2;
+            for (int c = 0; c < n2; ++c) {
+                dst[c] += qrs * src[c];
+            }
+        }
+    }
+    std::memcpy(data, tmp.data(), static_cast<size_t>(d) * sizeof(float));
+}
+
+static inline void kht_inverse(float * data, int d) {
+    if (d <= 1) {
+        return;
+    }
+    const int n2 = d & -d;
+    const int m = d / n2;
+    if (m == 9 && n2 == 256) {
+        const auto & q9 = kht_dct2_q9();
+        float tmp[2304];
+        for (int s = 0; s < 9; ++s) {
+            float * dst = tmp + s * 256;
+            const float q0 = q9[s];
+            for (int c = 0; c < 256; ++c) {
+                dst[c] = q0 * data[c];
+            }
+            for (int r = 1; r < 9; ++r) {
+                const float qrs = q9[static_cast<size_t>(r) * 9 + s];
+                const float * src = data + r * 256;
+                for (int c = 0; c < 256; ++c) {
+                    dst[c] += qrs * src[c];
+                }
+            }
+        }
+        std::memcpy(data, tmp, sizeof(tmp));
+    } else if (m > 1) {
+        const auto qm = kht_dct2_general(m);
+        std::vector<float> tmp(static_cast<size_t>(d), 0.0f);
+        for (int s = 0; s < m; ++s) {
+            float * dst = tmp.data() + static_cast<size_t>(s) * n2;
+            for (int r = 0; r < m; ++r) {
+                const float qrs = qm[static_cast<size_t>(r) * m + s];
+                const float * src = data + static_cast<size_t>(r) * n2;
+                for (int c = 0; c < n2; ++c) {
+                    dst[c] += qrs * src[c];
+                }
+            }
+        }
+        std::memcpy(data, tmp.data(), static_cast<size_t>(d) * sizeof(float));
+    }
+    for (int r = 0; r < m; ++r) {
+        fwht_inplace(data + static_cast<size_t>(r) * n2, n2);
+    }
+}
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -76,6 +223,12 @@ public:
         converter_up = read("photon.converter_up", rank, prefix * width);
         converter_gate = read("photon.converter_gate", width, prefix);
         converter_bias = read("photon.converter_bias", width, prefix);
+        if (gguf_find_tensor(header.get(), "photon.kht_d1") >= 0 &&
+            gguf_find_tensor(header.get(), "photon.kht_d2") >= 0) {
+            kht_d1 = read("photon.kht_d1", width, prefix);
+            kht_d2 = read("photon.kht_d2", width, prefix);
+            use_kht = true;
+        }
         nonlinear_mlp = optional_uint_value("photon.nonlinear_mlp", 0) != 0;
         salience_heads = static_cast<int>(optional_uint_value("photon.salience_heads", 1));
         require(salience_heads >= 1 && salience_heads <= 8 && width % salience_heads == 0,
@@ -109,7 +262,8 @@ public:
             return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
         };
         learned_converter = any_nz(chunk_down) || any_nz(chunk_up) ||
-                            any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
+                            any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias) ||
+                            (use_kht && (any_nz(kht_d1) || any_nz(kht_d2)));
     }
 
     std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
@@ -167,6 +321,31 @@ public:
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
+        std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
+        if (use_kht) {
+            std::vector<float> buf(static_cast<size_t>(width));
+            for (int i = 0; i < prefix; ++i) {
+                const size_t base = static_cast<size_t>(i) * width;
+                for (int j = 0; j < width; ++j) {
+                    buf[j] = parent[j] * kht_d1[base + j];
+                }
+                kht_forward(buf.data(), width);
+                if (nonlinear_mlp) {
+                    for (int j = 0; j < width; ++j) {
+                        buf[j] = silu(buf[j]);
+                    }
+                }
+                for (int j = 0; j < width; ++j) {
+                    buf[j] *= kht_d2[base + j];
+                }
+                kht_inverse(buf.data(), width);
+                for (int j = 0; j < width; ++j) {
+                    const size_t k = base + j;
+                    rows[i][j] = scale * (parent[j] * converter_gate[k] + buf[j] + converter_bias[k]);
+                }
+            }
+            return rows;
+        }
         auto hidden = multiply(converter_down, parent);
         if (nonlinear_mlp) {
             for (float & v : hidden) {
@@ -174,7 +353,6 @@ public:
             }
         }
         const auto expanded = multiply(converter_up, hidden);
-        std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
                 const int k = i * width + j;
@@ -182,6 +360,10 @@ public:
             }
         }
         return rows;
+    }
+
+    bool has_kht() const {
+        return use_kht;
     }
 
     bool has_learned_converter() const {
@@ -258,8 +440,10 @@ private:
     float scale = 0.0f;
     float salience_scale = 1.0f;
     bool learned_converter = false;
+    bool use_kht = false;
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
+    std::vector<float> kht_d1, kht_d2;
     std::vector<float> mtp_down, mtp_up;
 };
 
@@ -597,6 +781,104 @@ static llama_token sample_residual(const std::vector<double> & target,
         p *= inv_sum;
     }
     return sample_categorical(residual, rng);
+}
+
+struct SpeculativeVerifyResult {
+    llama_token token = LLAMA_TOKEN_NULL;
+    bool accepted = false;
+    int draft_index = -1;
+};
+
+// 100% lossless multi-draft Optimal-Transport Sequential Residual Coupling.
+// Accepts draft m with probability min(1, p_res^{(m)}(x_m) / q^{(m)}(x_m)) and updates
+// the residual target p_res^{(m+1)} = norm((p_res^{(m)} - q^{(m)})_+) on rejection.
+// Total acceptance probability: 1 - prod_m TV(p_res^{(m)}, q^{(m)}), exact marginal Y ~ target.
+static SpeculativeVerifyResult verify_sequential_residual_coupling(
+        const std::vector<double> & target,
+        const std::vector<std::vector<double>> & draft_dists,
+        const std::vector<llama_token> & draft_tokens,
+        std::mt19937_64 & rng) {
+    require(draft_dists.size() == draft_tokens.size(),
+            "mismatched draft distributions and draft token counts");
+    const size_t vocab = target.size();
+    const std::vector<double> * cur_target = &target;
+    std::vector<double> residual;
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+
+    for (size_t m = 0; m < draft_dists.size(); ++m) {
+        const auto & q = draft_dists[m];
+        const llama_token tok = draft_tokens[m];
+        require(q.size() == vocab && tok >= 0 && static_cast<size_t>(tok) < vocab,
+                "invalid draft distribution or token index");
+        const double pm = (*cur_target)[static_cast<size_t>(tok)];
+        const double qm = q[static_cast<size_t>(tok)];
+        const double u = uniform(rng);
+        if (qm > 0.0 && u * qm <= pm) {
+            return {tok, true, static_cast<int>(m)};
+        }
+        // Compute normalized residual target: norm(max(0, cur_target - q)).
+        residual.resize(vocab);
+        double tv_sum = 0.0;
+        for (size_t v = 0; v < vocab; ++v) {
+            const double diff = (*cur_target)[v] - q[v];
+            if (diff > 0.0) {
+                residual[v] = diff;
+                tv_sum += diff;
+            } else {
+                residual[v] = 0.0;
+            }
+        }
+        if (!(tv_sum > 0.0)) {
+            return {sample_categorical(*cur_target, rng), false, -1};
+        }
+        const double inv_tv = 1.0 / tv_sum;
+        for (double & v : residual) {
+            v *= inv_tv;
+        }
+        cur_target = &residual;
+    }
+    return {sample_categorical(*cur_target, rng), false, -1};
+}
+
+// Select the K distinct highest-probability draft tokens for deterministic Top-K tree verification.
+static std::vector<llama_token> select_deterministic_topk(const std::vector<double> & draft, int k) {
+    const int vocab = static_cast<int>(draft.size());
+    const int count = std::max(0, std::min(k, vocab));
+    if (count == 0) {
+        return {};
+    }
+    std::vector<int> idx(static_cast<size_t>(vocab));
+    std::iota(idx.begin(), idx.end(), 0);
+    auto cmp = [&](int a, int b) {
+        return draft[static_cast<size_t>(a)] > draft[static_cast<size_t>(b)];
+    };
+    if (count < vocab) {
+        std::nth_element(idx.begin(), idx.begin() + count, idx.end(), cmp);
+        idx.resize(static_cast<size_t>(count));
+    }
+    std::sort(idx.begin(), idx.end(), cmp);
+    std::vector<llama_token> out;
+    out.reserve(static_cast<size_t>(count));
+    for (int id : idx) {
+        out.push_back(static_cast<llama_token>(id));
+    }
+    return out;
+}
+
+// 100% lossless Deterministic Top-K Tree Speculative Verification.
+// Samples Y ~ target directly and accepts if Y matches any pre-verified Top-K(q) branch.
+// Acceptance probability: sum_{v in Top-K(q)} target(v), exact marginal Y ~ target.
+static SpeculativeVerifyResult verify_deterministic_topk_tree(
+        const std::vector<double> & target,
+        const std::vector<llama_token> & topk_tokens,
+        std::mt19937_64 & rng) {
+    const llama_token sampled = sample_categorical(target, rng);
+    for (size_t i = 0; i < topk_tokens.size(); ++i) {
+        if (topk_tokens[i] == sampled) {
+            return {sampled, true, static_cast<int>(i)};
+        }
+    }
+    return {sampled, false, -1};
 }
 
 static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama_model * model,

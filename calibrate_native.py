@@ -6,11 +6,100 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from gguf import GGUFReader, dequantize
 import numpy as np
 
-from calibration_data import examples, tokenize, write_sidecar
-from converter import digest
+try:
+    from gguf import GGUFReader, dequantize
+except ImportError:  # pragma: no cover
+    GGUFReader = dequantize = None
+
+try:
+    from calibration_data import examples, tokenize, write_sidecar
+except ImportError:  # pragma: no cover
+    examples = tokenize = write_sidecar = None
+
+try:
+    from converter import digest
+except ImportError:  # pragma: no cover
+    digest = None
+
+from calibrate import alternating_diagonal_rrr, woodbury_rrr
+
+
+def fit_lowrank_from_states(pooled_chunks, target_summaries, parent_hiddens,
+                            target_prefixes, rank: int,
+                            lam: float = 1e-2, iters: int = 3) -> dict[str, np.ndarray]:
+    """Fit full low-rank sidecar matrices in closed form without backprop.
+
+    Uses Ridge-Woodbury RRR for ``(chunk_down, chunk_up)`` and Alternating
+    Diagonal-RRR for ``(converter_gate, converter_bias, converter_down, converter_up)``.
+    """
+    x_chunk = np.asarray(pooled_chunks, dtype=np.float64)
+    r_chunk = np.asarray(target_summaries, dtype=np.float64)
+    h_parent = np.asarray(parent_hiddens, dtype=np.float64)
+    t_prefix = np.asarray(target_prefixes, dtype=np.float64)
+
+    chunk_down, chunk_up = woodbury_rrr(x_chunk, r_chunk, rank=rank, lam=lam)
+    gate, bias, conv_down, conv_up = alternating_diagonal_rrr(
+        h_parent, t_prefix, rank=rank, lam_g=lam, lam_r=lam, iters=iters,
+    )
+    return {
+        "chunk_down": np.asarray(chunk_down, dtype=np.float32),
+        "chunk_up": np.asarray(chunk_up, dtype=np.float32),
+        "converter_gate": np.asarray(gate, dtype=np.float32),
+        "converter_bias": np.asarray(bias, dtype=np.float32),
+        "converter_down": np.asarray(conv_down, dtype=np.float32),
+        "converter_up": np.asarray(conv_up, dtype=np.float32),
+    }
+
+
+def _unit_rms_np(x: np.ndarray) -> np.ndarray:
+    rms = np.sqrt(np.maximum(np.mean(x * x, axis=-1, keepdims=True), 1e-12))
+    return x / rms
+
+
+def _extract_embedding_targets(source, rows, chunk: int, prefix: int, width: int, scale: float):
+    """Build closed-form training pairs from native GGUF token embeddings when worker states are absent."""
+    table = next(tensor for tensor in GGUFReader(source).tensors if tensor.name == "token_embd.weight")
+    unique_ids = sorted({int(tid) for row in rows for tid in row["ids"][:row["prompt_tokens"]]})
+    if not unique_ids:
+        return None
+    id_to_idx = {tid: i for i, tid in enumerate(unique_ids)}
+    emb_rows = dequantize(table.data[np.asarray(unique_ids, dtype=np.int64)], table.tensor_type).astype(np.float64)
+    pooled_list, sum_res_list = [], []
+    parent_list, pref_list = [], []
+    for row in rows:
+        offset = row["prompt_tokens"]
+        archived = offset - (offset % chunk)
+        if archived < chunk:
+            continue
+        ids = row["ids"][:archived]
+        emb = emb_rows[[id_to_idx[int(t)] for t in ids]]
+        chunks = emb.reshape(-1, chunk, width)
+        pooled = chunks.reshape(-1, 4, chunk // 4, width).mean(axis=2).reshape(-1, 4 * width)
+        mean = chunks.mean(axis=1)
+        # Target summary: unit-RMS normalized recency-weighted chunk representation.
+        recency = np.linspace(0.5, 1.5, chunk, dtype=np.float64)
+        recency /= recency.sum()
+        target_sum = scale * _unit_rms_np(np.einsum("c,ncd->nd", recency, chunks))
+        pooled_list.append(pooled)
+        sum_res_list.append(target_sum - mean)
+
+        parent = _unit_rms_np(target_sum[-1:])[0]
+        tail_anchor = emb[max(0, archived - prefix):archived]
+        if tail_anchor.shape[0] < prefix:
+            pad = np.zeros((prefix - tail_anchor.shape[0], width), dtype=np.float64)
+            tail_anchor = np.vstack((pad, tail_anchor))
+        parent_list.append(parent)
+        pref_list.append(tail_anchor / max(scale, 1e-6))
+    if not pooled_list or not parent_list:
+        return None
+    return (
+        np.concatenate(pooled_list, axis=0),
+        np.concatenate(sum_res_list, axis=0),
+        np.stack(parent_list, axis=0),
+        np.stack(pref_list, axis=0),
+    )
 
 
 def latent_serving_audit(score):
@@ -41,7 +130,10 @@ def serving_prefix_nll(score, target_tokens):
 
 
 def train(args, source, source_sha, output):
+    if GGUFReader is None or write_sidecar is None or digest is None:
+        raise ImportError("native calibration requires gguf, calibration_data, and converter")
     chunk, prefix, rank = args.chunk, args.prefix, args.rank
+    fit_lowrank = bool(getattr(args, "fit_lowrank", False))
     if not (4 <= chunk <= 2048 and chunk % 4 == 0 and 0 <= args.tail < chunk
             and 2 <= prefix <= 32 and 1 <= rank <= 256 and args.steps > 0):
         raise ValueError("invalid native calibration dimensions")
@@ -72,10 +164,36 @@ def train(args, source, source_sha, output):
         "embedding_rms": np.array([scale], dtype=np.float32),
     }
 
-    def parameters(slope, gain, taper=1.0):
+    lowrank_tensors = None
+    if fit_lowrank:
+        teacher_states_path = getattr(args, "teacher_states", None)
+        if teacher_states_path:
+            npz = np.load(teacher_states_path)
+            lowrank_tensors = fit_lowrank_from_states(
+                npz["pooled_chunks"], npz["target_summaries"],
+                npz["parent_hiddens"], npz["target_prefixes"],
+                rank=rank,
+            )
+        else:
+            extracted = _extract_embedding_targets(source, training, chunk, prefix, width, scale)
+            if extracted is not None:
+                lowrank_tensors = fit_lowrank_from_states(*extracted, rank=rank)
+
+    def parameters(slope, gain, taper=1.0, use_lowrank=False):
         logits = positions * slope
         weights = np.exp(logits - logits.max())
         gates = (gain * np.power(taper, slots))[:, None]
+        if use_lowrank and lowrank_tensors is not None:
+            return {
+                "embedding_rms": tensors["embedding_rms"],
+                "chunk_weights": weights / weights.sum(dtype=np.float64),
+                "chunk_down": lowrank_tensors["chunk_down"],
+                "chunk_up": lowrank_tensors["chunk_up"],
+                "converter_down": lowrank_tensors["converter_down"],
+                "converter_up": lowrank_tensors["converter_up"],
+                "converter_bias": lowrank_tensors["converter_bias"],
+                "converter_gate": (lowrank_tensors["converter_gate"] * gates).astype(np.float32),
+            }
         return {
             **tensors,
             "chunk_weights": weights / weights.sum(dtype=np.float64),
@@ -125,18 +243,18 @@ def train(args, source, source_sha, output):
                     validation_audits[point] = latent_serving_audit(result)
                 return result["nll"]
 
-            baseline = (0.0, 1.0, 1.0)
+            baseline = (0.0, 1.0, 1.0, False)
             point = baseline
             try:
                 before = score(baseline, validation)
                 if not math.isfinite(before):
                     raise ValueError("non-finite held-out calibration metric")
-                zero_point = (0.0, 0.0, 1.0)
+                zero_point = (0.0, 0.0, 1.0, False)
                 zero_val = score(zero_point, validation)
                 probe_gains = (0.0, 0.2, 1.0) if args.steps == 1 else (0.0, 0.05, 0.2, 0.5, 1.0)
                 best_train = math.inf
                 for gain in probe_gains:
-                    candidate = (0.0, gain, 1.0)
+                    candidate = (0.0, gain, 1.0, False)
                     loss = score(candidate, training)
                     if loss < best_train:
                         point, best_train = candidate, loss
@@ -166,6 +284,11 @@ def train(args, source, source_sha, output):
                     after = zero_val
                 else:
                     after = score(point, validation)
+                if lowrank_tensors is not None:
+                    lr_candidate = (point[0], max(point[1], 0.2), point[2], True)
+                    lr_val = score(lr_candidate, validation)
+                    if math.isfinite(lr_val) and lr_val < after:
+                        point, after = lr_candidate, lr_val
                 if math.isfinite(zero_val) and (not math.isfinite(after) or zero_val < after):
                     point, after = zero_point, zero_val
                 if not math.isfinite(after) or after > before:
@@ -203,6 +326,7 @@ def train(args, source, source_sha, output):
              "validation_serving_prefix_latent_rows_peak_final": serving_latent_peaks[point],
              **validation_audits[point],
              "pooling_slope": point[0], "prefix_gain": point[1], "prefix_taper": point[2],
+             "fit_lowrank_applied": bool(point[3]),
              "train_sha256": digest(args.train), "validation_sha256": digest(args.validation)}
     write_sidecar(output, source_sha, config, audit, parameters(*point))
     return audit
