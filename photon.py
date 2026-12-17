@@ -1,23 +1,90 @@
 """Convert GGUF models and run .photon bundles with Shino Engine."""
 import argparse
 import codecs
+from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 from uuid import uuid4
 import re
 import subprocess
 import sys
-from gguf import GGUFReader
+try:
+    from gguf import GGUFReader
+except ImportError:  # pragma: no cover - optional when only routing helpers are imported
+    GGUFReader = None
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from jinja2 import TemplateError
 
+import os
 from bundle import resolve
-from converter import DEFAULT_WORKER
+try:
+    from converter import DEFAULT_WORKER
+except ImportError:  # pragma: no cover - optional when gguf is unavailable
+    DEFAULT_WORKER = Path(__file__).resolve().parent / ".build" / ("photon-core.exe" if os.name == "nt" else "photon-core")
 from gpu import add_arguments, arguments as gpu_arguments, require_gpu
 
 
+@dataclass(frozen=True)
+class RooflineCrossover:
+    kv_bytes_per_token: float
+    n_star_vram: int
+    n_star_ttft: int
+    n_star_tpot: int
+    n_star: int
+
+
+def estimate_roofline_crossover(
+    *,
+    n_layers: int,
+    n_kv_heads: int,
+    head_dim: int,
+    kv_bytes_per_el: float = 2.0,
+    vram_budget_bytes: int = 4 * (1 << 30),
+    model_weight_bytes: int = 4_500_000_000,
+    chunk: int = 64,
+    local_overhead: int = 128,
+    kv_shift_rollover: bool = False,
+) -> RooflineCrossover:
+    """Closed-form Roofline crossover estimator matching convert_unlock.cpp."""
+    layers = float(max(1, n_layers))
+    kv_heads = float(max(1, n_kv_heads))
+    dim = float(max(1, head_dim))
+    bytes_per_el = max(0.5, float(kv_bytes_per_el))
+    b_tok = 2.0 * layers * kv_heads * dim * bytes_per_el
+
+    c = max(4, int(chunk))
+    l_local = max(c, int(local_overhead))
+
+    n_star_vram = int(math.floor(float(max(0, vram_budget_bytes)) / b_tok))
+
+    alpha_enc = 0.05
+    denom = max(0.05, 1.0 - (1.0 / float(c)) - alpha_enc)
+    n_star_ttft = int(math.ceil(float(l_local) / denom))
+
+    rho = 1.0 if kv_shift_rollover else 2.0
+    extra_tpot = (rho * float(max(0, model_weight_bytes))) / (float(c) * b_tok)
+    n_star_tpot = l_local + int(math.ceil(extra_tpot))
+
+    n_star = max(0, min(n_star_vram, max(n_star_ttft, n_star_tpot)))
+    return RooflineCrossover(
+        kv_bytes_per_token=b_tok,
+        n_star_vram=n_star_vram,
+        n_star_ttft=n_star_ttft,
+        n_star_tpot=n_star_tpot,
+        n_star=n_star,
+    )
+
+
+def select_auto_mode(total_tokens: int, crossover: RooflineCrossover) -> str:
+    """Route N <= N* to lossless full_context and N > N* to hiergen."""
+    return "full_context" if total_tokens <= crossover.n_star else "hiergen"
+
+
 def chat_template(source):
+    if GGUFReader is None:
+        raise ImportError("gguf package is required to read GGUF chat templates")
     reader=GGUFReader(source)
     field=reader.get_field("tokenizer.chat_template")
     if field is None:
@@ -92,7 +159,7 @@ def render_request(render, history, *, header_first=False):
     return request
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False):
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False, kv_shift_rollover=False, mode="hiergen", vram_budget_bytes=None):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            encoding="utf-8",bufsize=1) as proc:
@@ -109,6 +176,10 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 raise RuntimeError("--compact-kv requires a bundle with learned HierGen weights and a compatible worker")
             if fast_prefill and not ready.get("fast_prefill"):
                 raise RuntimeError("--fast-prefill requires a bundle with learned HierGen weights and a compatible worker")
+            if kv_shift_rollover and not ready.get("kv_shift_rollover"):
+                raise RuntimeError("--kv-shift-rollover requires a bundle with learned HierGen weights and a compatible worker")
+            if mode == "auto" and not ready.get("auto_router"):
+                raise RuntimeError("--mode auto requires a worker with Roofline auto-routing support")
             history=[]
             while True:
                 if prompt is None:
@@ -133,6 +204,12 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                     request["compact_kv"] = True
                 if fast_prefill:
                     request["fast_prefill"] = True
+                if kv_shift_rollover:
+                    request["kv_shift_rollover"] = True
+                if mode and mode != "hiergen":
+                    request["mode"] = mode
+                if vram_budget_bytes is not None:
+                    request["vram_budget_bytes"] = int(vram_budget_bytes)
                 proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
                 proc.stdin.flush()
                 decoder=codecs.getincrementaldecoder("utf-8")("replace")
@@ -181,6 +258,9 @@ def chat_command(argv):
                         help="Prefill eligible chat role tokens before the learned HierGen prefix")
     parser.add_argument("--compact-kv",action="store_true",help="Use Q8_0 K/V cache on the learned HierGen path")
     parser.add_argument("--fast-prefill",action="store_true",help="Opt in to grouped final-token prefill (can change generated tokens)")
+    parser.add_argument("--kv-shift-rollover",action="store_true",help="Use zero-copy KV-shift rollover when llama_memory_can_shift is supported")
+    parser.add_argument("--mode",choices=("auto","hiergen","full_context"),default="hiergen",help="Routing mode: hiergen, full_context, or Roofline auto router")
+    parser.add_argument("--vram-budget-mb",type=int,default=None,help="Optional KV cache VRAM/RAM budget in MiB for --mode auto Roofline routing")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     parser.add_argument("--verify-cache",action="store_true",
                         help="Recompute full SHA-256 digests of cached payloads on startup")
@@ -188,8 +268,11 @@ def chat_command(argv):
     require_gpu(parser,args)
     config=resolve(args.bundle,args.bundle_cache,verify_cache=args.verify_cache)
     render=chat_template(Path(config["source"]["path"]))
+    vram_budget_bytes = args.vram_budget_mb * (1 << 20) if args.vram_budget_mb is not None else None
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
-         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill)
+         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv,
+         fast_prefill=args.fast_prefill, kv_shift_rollover=args.kv_shift_rollover,
+         mode=args.mode, vram_budget_bytes=vram_budget_bytes)
     return 0
 
 

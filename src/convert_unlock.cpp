@@ -139,6 +139,34 @@ public:
             if (ptr != MAP_FAILED) {
                 mapped_base = static_cast<const uint8_t *>(ptr);
                 mapped_size = static_cast<size_t>(file_size);
+                // Selective madvise: MADV_RANDOM strictly on token_embd.weight slice (random token lookups),
+                // and MADV_HUGEPAGE / MADV_WILLNEED on transformer layers — never MADV_RANDOM on the whole GGUF.
+                const long ps = ::sysconf(_SC_PAGESIZE);
+                const size_t page_size = ps > 0 ? static_cast<size_t>(ps) : static_cast<size_t>(4096);
+                const size_t page_mask = page_size - 1;
+                const size_t embd_offset = static_cast<size_t>(offset);
+                const size_t embd_bytes = static_cast<size_t>(rows) * row_bytes;
+                const size_t embd_start = embd_offset & ~page_mask;
+                const size_t embd_end = std::min(mapped_size, embd_offset + embd_bytes);
+                if (embd_end > embd_start) {
+                    (void)::madvise(const_cast<uint8_t *>(mapped_base) + embd_start,
+                                    embd_end - embd_start, MADV_RANDOM);
+                }
+                const size_t layers_start = (embd_end + page_mask) & ~page_mask;
+                if (layers_start < mapped_size) {
+                    const size_t layers_len = mapped_size - layers_start;
+#ifdef MADV_HUGEPAGE
+                    (void)::madvise(const_cast<uint8_t *>(mapped_base) + layers_start,
+                                    layers_len, MADV_HUGEPAGE);
+#endif
+                    if (layers_len <= (UINT64_C(4) << 30)) {
+                        (void)::madvise(const_cast<uint8_t *>(mapped_base) + layers_start,
+                                        layers_len, MADV_WILLNEED);
+                    } else {
+                        (void)::madvise(const_cast<uint8_t *>(mapped_base) + layers_start,
+                                        layers_len, MADV_SEQUENTIAL);
+                    }
+                }
             } else {
                 ::close(mapped_fd);
                 mapped_fd = -1;
@@ -617,7 +645,10 @@ static Model load_model(const fs::path & path, const GpuOptions & options = {}) 
     params.devices = devices.data();
     params.n_gpu_layers = options.gpu ? options.gpu_layers : 0;
     params.load_mode = LLAMA_LOAD_MODE_MMAP;
-    params.use_extra_bufts = false;
+    params.use_extra_bufts = true;
+    // Bypass CUDA_Host on partial GPU offload so it does not shadow CPU_REPACK repacked CPU weights.
+    const bool partial_gpu_offload = options.gpu && options.gpu_layers >= 0;
+    params.no_host = partial_gpu_offload;
     Model model(llama_model_load_from_file(path.u8string().c_str(), params), llama_model_free);
     require(bool(model), "llama.cpp could not load the original Unlock model");
     return model;
@@ -790,6 +821,58 @@ public:
             return false;
         }
         position = first_rejected;
+        return true;
+    }
+
+    bool can_shift() const {
+        return llama_memory_can_shift(llama_get_memory(ctx.get()));
+    }
+
+    // Tier-2 zero-copy KV-shift rollover: evict oldest `evict_count` live tokens, shift
+    // remaining live tokens left by `-evict_count`, and overwrite the P prefix latent slots in-place.
+    bool shift_rollover_kv(llama_pos prefix_start, int prefix_len,
+                           llama_pos live_start, int evict_count,
+                           const std::vector<std::vector<float>> & new_prefix_latents,
+                           const llama_token * tail_last_token,
+                           bool return_hidden) {
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        if (!llama_memory_can_shift(mem)) {
+            return false;
+        }
+        if (prefix_len <= 0 || static_cast<int>(new_prefix_latents.size()) != prefix_len ||
+            evict_count <= 0 || live_start < prefix_start + prefix_len ||
+            live_start + evict_count > position) {
+            return false;
+        }
+        const llama_pos old_pos = position;
+        const bool has_remaining_live = (live_start + evict_count < old_pos);
+        if (has_remaining_live && tail_last_token == nullptr) {
+            return false;
+        }
+        if (!llama_memory_seq_rm(mem, 0, prefix_start, prefix_start + prefix_len)) {
+            return false;
+        }
+        if (!llama_memory_seq_rm(mem, 0, live_start, live_start + evict_count)) {
+            return false;
+        }
+        if (has_remaining_live) {
+            // Evict the final live token so we can re-evaluate it after shifting to refresh logits/hidden.
+            if (!llama_memory_seq_rm(mem, 0, old_pos - 1, old_pos)) {
+                return false;
+            }
+            if (live_start + evict_count < old_pos - 1) {
+                llama_memory_seq_add(mem, 0, live_start + evict_count, old_pos - 1, -evict_count);
+            }
+        }
+        const llama_pos shifted_end = old_pos - evict_count;
+        position = prefix_start;
+        prefill_latents(new_prefix_latents, true, return_hidden);
+        if (has_remaining_live) {
+            position = shifted_end - 1;
+            step(*tail_last_token);
+        } else {
+            position = shifted_end;
+        }
         return true;
     }
 
@@ -2128,33 +2211,99 @@ struct SamplingParams {
     uint32_t seed = 0;
 };
 
+struct RooflineCrossover {
+    double kv_bytes_per_token = 0.0;
+    int64_t n_star_vram = 0;
+    int64_t n_star_ttft = 0;
+    int64_t n_star_tpot = 0;
+    int64_t n_star = 0;
+};
+
+static RooflineCrossover estimate_roofline_crossover(int n_layers, int n_kv_heads, int head_dim,
+                                                     double kv_bytes_per_el, uint64_t vram_budget_bytes,
+                                                     uint64_t model_weight_bytes, int chunk,
+                                                     int local_overhead, bool kv_shift_rollover) {
+    RooflineCrossover out;
+    const double layers = static_cast<double>(std::max(1, n_layers));
+    const double kv_heads = static_cast<double>(std::max(1, n_kv_heads));
+    const double dim = static_cast<double>(std::max(1, head_dim));
+    const double bytes_per_el = std::max(0.5, kv_bytes_per_el);
+    const double b_tok = 2.0 * layers * kv_heads * dim * bytes_per_el;
+    out.kv_bytes_per_token = b_tok;
+
+    const int c = std::max(4, chunk);
+    const int l_local = std::max(c, local_overhead);
+
+    // 1) VRAM / KV capacity crossover: full_context fits iff N * b_tok <= vram_budget_bytes.
+    out.n_star_vram = static_cast<int64_t>(std::floor(static_cast<double>(vram_budget_bytes) / b_tok));
+
+    // 2) TTFT prefill crossover: N = N / C + alpha_enc * N + L_local  =>  N*_TTFT = ceil(L_local / (1 - 1/C - alpha_enc)).
+    constexpr double alpha_enc = 0.05;
+    const double denom = std::max(0.05, 1.0 - (1.0 / static_cast<double>(c)) - alpha_enc);
+    out.n_star_ttft = static_cast<int64_t>(std::ceil(static_cast<double>(l_local) / denom));
+
+    // 3) TPOT decode crossover: W + N*b_tok = W*(1 + rho/C) + L_local*b_tok  =>  N*_TPOT = L_local + ceil(rho * W / (C * b_tok)).
+    const double rho = kv_shift_rollover ? 1.0 : 2.0;
+    const double extra_tpot = (rho * static_cast<double>(model_weight_bytes)) / (static_cast<double>(c) * b_tok);
+    out.n_star_tpot = static_cast<int64_t>(l_local) + static_cast<int64_t>(std::ceil(extra_tpot));
+
+    // Combined Roofline crossover: cap by VRAM safety, otherwise keep lossless full_context until
+    // both prefill and decode cross over.
+    out.n_star = std::max<int64_t>(0, std::min(out.n_star_vram, std::max(out.n_star_ttft, out.n_star_tpot)));
+    return out;
+}
+
+static RooflineCrossover estimate_model_roofline_crossover(llama_model * model, int chunk, int local_overhead,
+                                                           bool compact_kv, bool kv_shift_rollover,
+                                                           uint64_t vram_budget_bytes) {
+    const int n_layers = llama_model_n_layer(model);
+    const int n_kv_heads = llama_model_n_head_kv(model);
+    const int n_head = std::max(1, llama_model_n_head(model));
+    const int head_dim = std::max(1, llama_model_n_embd(model) / n_head);
+    const double kv_bytes_per_el = compact_kv ? 1.0 : 2.0;
+    const uint64_t weight_bytes = llama_model_size(model);
+    return estimate_roofline_crossover(n_layers, n_kv_heads, head_dim, kv_bytes_per_el,
+                                       vram_budget_bytes, weight_bytes, chunk, local_overhead,
+                                       kv_shift_rollover);
+}
+
 static json full_context(llama_model * model, const std::vector<llama_token> & prompt,
                          int budget, int threads, llama_sampler * sampler = nullptr,
                          const TextBoundary & boundary = {}, const TokenObserver & observe = {},
-                         ResponseStarts starts = {}, const std::vector<llama_token> & draft = {}) {
+                         ResponseStarts starts = {}, const std::vector<llama_token> & draft = {},
+                         int max_context = 0) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     double prefill_seconds = 0;
     // Inkling also stores short-convolution state. Retain enough snapshots
     // to roll that state back alongside the attention keys and values.
     const int rollback = draft.size() > 1 ? static_cast<int>(draft.size()) - 1 : 0;
-    // Reserve room for ordinary answers before growing towards the caller's
-    // full token budget. Cache allocation must not depend on the user supplying
-    // a small output limit.
-    int room = std::min(budget, 512);
+    // Allocate the full requested/available context up front (eliminating the 512-token
+    // re-prefill cliff), falling back to compact KV or smaller room only on actual OOM.
+    const int model_ctx = llama_model_n_ctx_train(model);
+    const int effective_ctx = max_context > 0 ? std::min(max_context, model_ctx) : model_ctx;
+    const int available_room = std::max(1, effective_ctx - static_cast<int>(prompt.size()));
+    int room = std::min(budget, available_room);
     std::unique_ptr<Session> target;
     bool compact_kv = false;
     const auto allocate = [&](int snapshots) {
         target.reset();
-        const int limit = static_cast<int>(prompt.size()) + room;
-        try {
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
-        } catch (const std::runtime_error &) {
-            if (compact_kv) {
+        while (true) {
+            const int limit = static_cast<int>(prompt.size()) + room;
+            try {
+                target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
+                break;
+            } catch (const std::runtime_error &) {
+                if (!compact_kv) {
+                    compact_kv = true;
+                    continue;
+                }
+                if (room > 512) {
+                    room = std::max(512, room / 2);
+                    continue;
+                }
                 throw;
             }
-            compact_kv = true;
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
         }
         const auto before_prefill = Clock::now();
         target->append(prompt.data(), prompt.size());
@@ -2431,15 +2580,29 @@ public:
         return portable_mode() && learned && learned->has_learned_converter();
     }
 
+    int hiergen_chunk_size() const {
+        return learned ? learned->chunk : manifest.value("chunk_size", 64);
+    }
+
+    int hiergen_local_overhead() const {
+        if (learned) {
+            return learned->chunk + learned->prefix + learned->prompt_tail + learned->retrieval_tokens;
+        }
+        return manifest.value("chunk_size", 64) + manifest.value("exact_history", 64);
+    }
+
     json generate(const std::vector<llama_token> & prompt, int budget, int threads,
                   llama_sampler * sampler = nullptr, const TextBoundary & boundary = {},
                   const TokenObserver & observe = {}, ResponseStarts starts = {},
                   SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                   bool header_first = false, int inkling_header_begin = -1, bool compact_kv = false,
-                  bool fast_prefill = false) {
+                  bool fast_prefill = false, bool kv_shift_rollover = false,
+                  bool left_aligned_chunks = true) {
         if (learned) {
             return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
-                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin, true, compact_kv, fast_prefill);
+                           observe, std::move(starts), nullptr, sampling, rendered, header_first,
+                           inkling_header_begin, true, compact_kv, fast_prefill, &coarse_cache,
+                           kv_shift_rollover, left_aligned_chunks);
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -2705,6 +2868,7 @@ private:
     Model model;
     std::unique_ptr<LearnedHierarchy> learned;
     std::unique_ptr<RetrofitHierarchy> retrofit;
+    CoarseSessionCache coarse_cache;
 };
 
 static void write_json(const json & value) {
@@ -2929,11 +3093,16 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
                 {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()},
-                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
+                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()},
+                {"kv_shift_rollover", runtime.supports_compact_kv()}, {"auto_router", true}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
         bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
+        bool kv_shift_rollover = false;
+        bool left_aligned_chunks = true;
+        std::string routing_mode = "hiergen";
+        uint64_t vram_budget_bytes = options.gpu ? (UINT64_C(4) << 30) : (UINT64_C(8) << 30);
         int inkling_header_begin = -1;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
@@ -3011,9 +3180,17 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     "header-first requires a portable bundle with a learned converter");
             compact_kv = request.value("compact_kv", false);
             fast_prefill = request.value("fast_prefill", false);
-            require(!(compact_kv || fast_prefill) ||
+            kv_shift_rollover = request.value("kv_shift_rollover", false);
+            left_aligned_chunks = request.value("left_aligned_chunks", true);
+            routing_mode = request.value("mode", std::string("hiergen"));
+            require(routing_mode == "hiergen" || routing_mode == "full_context" || routing_mode == "auto",
+                    "mode must be hiergen, full_context, or auto");
+            if (request.contains("vram_budget_bytes")) {
+                vram_budget_bytes = request.at("vram_budget_bytes").get<uint64_t>();
+            }
+            require(!(compact_kv || fast_prefill || kv_shift_rollover) ||
                     (runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
-                    "compact-kv and fast-prefill require the learned HierGen generation path");
+                    "compact-kv, fast-prefill, and kv-shift-rollover require the learned HierGen generation path");
             framed = request.value("framed", false);
             stop_at_text_end = request.value("stop_at_text_end", !framed);
             temperature = request.at("temperature").get<float>();
@@ -3119,12 +3296,41 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
         }
         try {
             const TextBoundary boundary = stop_at_text_end ? text_boundary : TextBoundary{};
-            auto result = omit_initial_prefix
-                ? runtime.probe_without_initial_prefix(prompt, budget, threads, sampler.get(), boundary, std::move(starts))
-                : reference
-                    ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
-                    : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
-                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill);
+            json result;
+            if (omit_initial_prefix) {
+                result = runtime.probe_without_initial_prefix(prompt, budget, threads, sampler.get(), boundary, std::move(starts));
+            } else if (reference) {
+                result = full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts), {}, context_limit);
+            } else if (routing_mode == "full_context") {
+                result = full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts), {}, context_limit);
+                result["routed_mode"] = "full_context";
+            } else if (routing_mode == "auto") {
+                const auto xover = estimate_model_roofline_crossover(
+                    runtime.get(), runtime.hiergen_chunk_size(), runtime.hiergen_local_overhead(),
+                    compact_kv, kv_shift_rollover, vram_budget_bytes);
+                const int64_t total_tokens = static_cast<int64_t>(prompt.size()) + static_cast<int64_t>(budget);
+                const bool use_full = total_tokens <= xover.n_star;
+                if (use_full) {
+                    result = full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts), {}, context_limit);
+                    result["routed_mode"] = "full_context";
+                } else {
+                    result = runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
+                                              SamplingParams{temperature, top_p, seed}, rendered, header_first,
+                                              inkling_header_begin, compact_kv, fast_prefill, kv_shift_rollover,
+                                              left_aligned_chunks);
+                    result["routed_mode"] = "hiergen";
+                }
+                result["crossover_n_star"] = xover.n_star;
+                result["crossover_n_star_vram"] = xover.n_star_vram;
+                result["crossover_n_star_ttft"] = xover.n_star_ttft;
+                result["crossover_n_star_tpot"] = xover.n_star_tpot;
+            } else {
+                result = runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
+                                          SamplingParams{temperature, top_p, seed}, rendered, header_first,
+                                          inkling_header_begin, compact_kv, fast_prefill, kv_shift_rollover,
+                                          left_aligned_chunks);
+                result["routed_mode"] = "hiergen";
+            }
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }

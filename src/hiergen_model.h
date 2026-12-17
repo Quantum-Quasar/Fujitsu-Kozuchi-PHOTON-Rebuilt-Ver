@@ -110,6 +110,45 @@ public:
         };
         learned_converter = any_nz(chunk_down) || any_nz(chunk_up) ||
                             any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
+        // Compute a deterministic 64-bit FNV-1a sidecar fingerprint for CoarseSessionCache keying.
+        uint64_t fp = UINT64_C(0xcbf29ce484222325);
+        const auto mix_u64 = [&](uint64_t v) {
+            fp ^= v;
+            fp *= UINT64_C(0x100000001b3);
+        };
+        const auto mix_str = [&](const std::string & s) {
+            for (unsigned char c : s) mix_u64(c);
+            mix_u64(0xff);
+        };
+        const auto mix_vec = [&](const std::vector<float> & v) {
+            mix_u64(v.size());
+            const size_t stride = std::max<size_t>(1, v.size() / 64);
+            for (size_t i = 0; i < v.size(); i += stride) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &v[i], sizeof(bits));
+                mix_u64(bits);
+            }
+        };
+        mix_str(path.u8string());
+        mix_str(description.at("source_sha256").get<std::string>());
+        mix_u64(static_cast<uint64_t>(chunk));
+        mix_u64(static_cast<uint64_t>(prefix));
+        mix_u64(static_cast<uint64_t>(rank));
+        mix_u64(static_cast<uint64_t>(prompt_tail));
+        mix_u64(static_cast<uint64_t>(retrieval_tokens));
+        mix_u64(static_cast<uint64_t>(tool_context_tokens));
+        mix_u64(static_cast<uint64_t>(active_turn_tokens));
+        mix_u64(static_cast<uint64_t>(nonlinear_mlp ? 1 : 0));
+        mix_u64(static_cast<uint64_t>(salience_heads));
+        mix_u64(static_cast<uint64_t>(mtp_steps));
+        mix_vec(chunk_weights);
+        mix_vec(chunk_down);
+        mix_vec(chunk_up);
+        mix_vec(converter_down);
+        mix_vec(converter_up);
+        mix_vec(converter_gate);
+        mix_vec(converter_bias);
+        sidecar_fingerprint = fp;
     }
 
     std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
@@ -192,6 +231,10 @@ public:
         return mtp_steps > 0;
     }
 
+    uint64_t fingerprint() const {
+        return sidecar_fingerprint;
+    }
+
     std::vector<float> predict_mtp(const std::vector<float> & hidden,
                                    const std::vector<float> & token_emb,
                                    int steps) const {
@@ -227,6 +270,7 @@ public:
     int active_turn_tokens = 0;
     int mtp_steps = 0;
     int mtp_rank = 0;
+    uint64_t sidecar_fingerprint = 0;
 
 private:
     static float silu(float x) {
@@ -599,6 +643,68 @@ static llama_token sample_residual(const std::vector<double> & target,
     return sample_categorical(residual, rng);
 }
 
+struct MerkleHash128 {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+
+    bool operator==(const MerkleHash128 & other) const {
+        return lo == other.lo && hi == other.hi;
+    }
+    bool operator!=(const MerkleHash128 & other) const {
+        return !(*this == other);
+    }
+};
+
+static inline uint64_t photon_splitmix64(uint64_t x) {
+    x += UINT64_C(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static inline MerkleHash128 merkle_chunk_hash(const MerkleHash128 & prev,
+                                              const llama_token * tokens, int count,
+                                              uint64_t sidecar_fp) {
+    uint64_t lo = UINT64_C(0xcbf29ce484222325) ^ prev.lo ^ sidecar_fp;
+    lo *= UINT64_C(0x100000001b3);
+    lo ^= static_cast<uint64_t>(count);
+    lo *= UINT64_C(0x100000001b3);
+
+    uint64_t hi = photon_splitmix64(prev.hi ^ photon_splitmix64(sidecar_fp) ^
+                                    (static_cast<uint64_t>(count) * UINT64_C(0x9e3779b97f4a7c15)));
+    for (int i = 0; i < count; ++i) {
+        const uint64_t tok = static_cast<uint64_t>(static_cast<uint32_t>(tokens[i]));
+        lo ^= tok;
+        lo *= UINT64_C(0x100000001b3);
+        hi = photon_splitmix64(hi ^ (tok + UINT64_C(0x9e3779b97f4a7c15)));
+    }
+    lo = photon_splitmix64(lo ^ hi);
+    hi = photon_splitmix64(hi ^ lo);
+    return {lo, hi};
+}
+
+// Persistent multi-turn coarse KV prefix cache keyed by chained 128-bit Merkle hashes
+// of (chunk_tokens[0..k], sidecar_fingerprint).
+struct CoarseSessionCache {
+    std::unique_ptr<Session> session;
+    int capacity = 0;
+    int threads = 0;
+    bool compact_kv = false;
+    uint64_t sidecar_fingerprint = 0;
+    std::vector<MerkleHash128> chunk_hashes;
+    std::vector<float> last_hidden;
+    bool has_last_hidden = false;
+
+    void clear() {
+        if (session) {
+            session->reset();
+        }
+        chunk_hashes.clear();
+        last_hidden.clear();
+        has_last_hidden = false;
+    }
+};
+
 static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama_model * model,
                     const std::vector<llama_token> & prompt, int budget, int threads,
                     llama_sampler * sampler, const TextBoundary & boundary,
@@ -607,7 +713,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false, CoarseSessionCache * coarse_cache = nullptr,
+                    bool kv_shift_rollover = false, bool left_aligned_chunks = true) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -626,9 +733,87 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // Its first archived block then has the same alignment as a fresh prefill.
     const int transition_tail = complete == 0 && tail + budget >= chunk ? hierarchy.prompt_tail : 0;
     const int rolling_tail = tools.empty() ? hierarchy.prompt_tail : 0;
+    // Build chunk spans and chained 128-bit Merkle hashes over [0, archive).
+    // Default left-aligned tail-partial chunking keeps [0..C), [C..2C), ... stable across turns.
+    std::vector<std::pair<int, int>> chunk_spans;
+    std::vector<MerkleHash128> target_hashes;
+    chunk_spans.reserve(static_cast<size_t>(complete));
+    target_hashes.reserve(static_cast<size_t>(complete));
+    {
+        MerkleHash128 running_hash{};
+        for (int offset = 0, i = 0; offset < archive; ++i) {
+            const int count = left_aligned_chunks
+                ? std::min(chunk, archive - offset)
+                : ((i == 0 && partial) ? partial : chunk);
+            chunk_spans.emplace_back(offset, count);
+            running_hash = merkle_chunk_hash(running_hash, prompt.data() + offset, count, hierarchy.fingerprint());
+            target_hashes.push_back(running_hash);
+            offset += count;
+        }
+    }
+    require(static_cast<int>(chunk_spans.size()) == complete, "PHOTON chunk span coverage mismatch");
+
     // Both sessions request only the last output row, including during batched prefill.
-    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk),
-                   threads, true, 1, 0, compact_kv);
+    const int needed_coarse = std::max(1, complete + (tail + budget + transition_tail) / chunk);
+    std::unique_ptr<Session> owned_coarse;
+    int common_chunks = 0;
+    bool reuse_cached_hidden = false;
+    if (coarse_cache != nullptr) {
+        const bool compatible = coarse_cache->session != nullptr &&
+                                coarse_cache->capacity >= needed_coarse &&
+                                coarse_cache->threads == threads &&
+                                coarse_cache->compact_kv == compact_kv &&
+                                coarse_cache->sidecar_fingerprint == hierarchy.fingerprint();
+        if (compatible) {
+            const int max_common = static_cast<int>(
+                std::min(coarse_cache->chunk_hashes.size(), target_hashes.size()));
+            while (common_chunks < max_common &&
+                   coarse_cache->chunk_hashes[static_cast<size_t>(common_chunks)] ==
+                       target_hashes[static_cast<size_t>(common_chunks)]) {
+                ++common_chunks;
+            }
+            if (common_chunks > 0) {
+                const bool exact_tail_hit =
+                    (common_chunks == complete &&
+                     static_cast<int>(coarse_cache->chunk_hashes.size()) == complete &&
+                     coarse_cache->has_last_hidden);
+                if (exact_tail_hit) {
+                    reuse_cached_hidden = true;
+                } else {
+                    // If all chunks matched after truncation, re-evaluate only the final chunk
+                    // so coarse.hidden() is guaranteed fresh.
+                    if (common_chunks == complete && complete > 0) {
+                        --common_chunks;
+                    }
+                    if (common_chunks < static_cast<int>(coarse_cache->chunk_hashes.size())) {
+                        if (!coarse_cache->session->discard_after(common_chunks)) {
+                            coarse_cache->clear();
+                            common_chunks = 0;
+                        } else {
+                            coarse_cache->chunk_hashes.resize(static_cast<size_t>(common_chunks));
+                            coarse_cache->has_last_hidden = false;
+                        }
+                    }
+                }
+            } else {
+                coarse_cache->clear();
+            }
+        } else {
+            const int alloc_cap = std::max(needed_coarse, std::min(256, llama_model_n_ctx_train(model)));
+            coarse_cache->session = std::make_unique<Session>(model, alloc_cap, threads, true, 1, 0, compact_kv);
+            coarse_cache->capacity = alloc_cap;
+            coarse_cache->threads = threads;
+            coarse_cache->compact_kv = compact_kv;
+            coarse_cache->sidecar_fingerprint = hierarchy.fingerprint();
+            coarse_cache->chunk_hashes.clear();
+            coarse_cache->last_hidden.clear();
+            coarse_cache->has_last_hidden = false;
+        }
+    } else {
+        owned_coarse = std::make_unique<Session>(model, needed_coarse, threads, true, 1, 0, compact_kv);
+    }
+    Session & coarse = coarse_cache ? *coarse_cache->session : *owned_coarse;
+
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
@@ -654,7 +839,44 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
     int cached_tools_len = 0;
-    const auto apply_parent = [&](bool rollover) {
+    llama_pos last_prefix_start = -1;
+    int last_prefix_len = 0;
+    llama_pos last_live_start = 0;
+    std::vector<llama_token> last_post_latent_tokens;
+    int kv_shift_rollovers = 0;
+    int full_rollovers = 0;
+
+    const auto current_coarse_hidden = [&]() -> std::vector<float> {
+        if (reuse_cached_hidden && coarse_cache && coarse_cache->has_last_hidden) {
+            return coarse_cache->last_hidden;
+        }
+        return coarse.hidden();
+    };
+
+    const auto build_post_latent = [&](bool moved_header, int & recovered_count) {
+        std::vector<llama_token> post_tokens;
+        const int hdr_stop = std::min(user_hdr_end, archived);
+        const bool has_header = hdr_stop > user_hdr_begin;
+        const int search_end = std::min(archived, instruction_start);
+        const auto recovered = recall.retrieve_records(search_end);
+        recovered_count = static_cast<int>(recovered.size());
+        const int inst_copy_start = std::max(instruction_start, user_hdr_end);
+        const int inst_len = archived > inst_copy_start ? archived - inst_copy_start : 0;
+        post_tokens.reserve(turn.prefix.size() +
+                            static_cast<size_t>(has_header && !moved_header ? (hdr_stop - user_hdr_begin) : 0) +
+                            recovered.size() + static_cast<size_t>(inst_len));
+        post_tokens.insert(post_tokens.end(), turn.prefix.begin(), turn.prefix.end());
+        if (has_header && !moved_header) {
+            post_tokens.insert(post_tokens.end(), prompt.begin() + user_hdr_begin, prompt.begin() + hdr_stop);
+        }
+        post_tokens.insert(post_tokens.end(), recovered.begin(), recovered.end());
+        if (inst_len > 0) {
+            post_tokens.insert(post_tokens.end(), prompt.begin() + inst_copy_start, prompt.begin() + archived);
+        }
+        return post_tokens;
+    };
+
+    const auto apply_parent = [&](bool rollover, const std::vector<llama_token> * tail_tokens = nullptr) {
         // Preserve static tools KV prefix across chunk rollovers instead of wiping & re-prefilling.
         if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
             // Static tools prefix [0, cached_tools_len) remains warm in KV cache.
@@ -662,15 +884,17 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             local.reset();
             cached_tools_len = 0;
             if (!tools.empty()) {
-                local.append(tools.data(), tools.size());
+                local.append(tools.data(), static_cast<int>(tools.size()));
                 cached_tools_len = static_cast<int>(tools.size());
             }
         }
         const int hdr_stop = std::min(user_hdr_end, archived);
         const bool has_header = hdr_stop > user_hdr_begin;
         bool moved_header = false;
+        last_prefix_start = -1;
+        last_prefix_len = 0;
         if (use_latent_prefix) {
-            const auto prefix_latents = hierarchy.condition(coarse.hidden());
+            const auto prefix_latents = hierarchy.condition(current_coarse_hidden());
             const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
                 [](const std::vector<float> & row) {
                     return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
@@ -690,49 +914,81 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                         ++header_first_rebuilds;
                     }
                 }
+                last_prefix_start = local.position;
+                last_prefix_len = static_cast<int>(prefix_latents.size());
                 local.prefill_latents(prefix_latents, true, use_mtp);
                 if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, prefix_latents.size());
             }
         }
-        if (!turn.prefix.empty()) {
-            local.append(turn.prefix.data(), turn.prefix.size());
+        int recovered_count = 0;
+        auto post_tokens = build_post_latent(moved_header, recovered_count);
+        last_post_latent_tokens = post_tokens;
+        last_live_start = local.position + static_cast<llama_pos>(post_tokens.size());
+        // Coalesce post-latent spans (turn.prefix, user_hdr, recovered, inst_copy, current)
+        // into a single local.append() call to minimize weight sweeps.
+        if (tail_tokens && !tail_tokens->empty()) {
+            post_tokens.insert(post_tokens.end(), tail_tokens->begin(), tail_tokens->end());
         }
-        if (has_header && !moved_header) {
-            local.append(prompt.data() + user_hdr_begin, hdr_stop - user_hdr_begin);
+        if (!post_tokens.empty()) {
+            local.append(post_tokens.data(), static_cast<int>(post_tokens.size()));
         }
-        const int search_end = std::min(archived, instruction_start);
-        const auto recovered = recall.retrieve_records(search_end);
-        if (!recovered.empty()) {
-            local.append(recovered.data(), recovered.size());
+        copied = std::max(copied, recovered_count);
+    };
+
+    const auto perform_rollover = [&](bool first_transition, int consumed,
+                                      const std::vector<llama_token> & remaining_current) {
+        if (kv_shift_rollover && !first_transition && use_latent_prefix &&
+            last_prefix_start >= 0 && last_prefix_len > 0 && local.can_shift()) {
+            const auto new_prefix_latents = hierarchy.condition(current_coarse_hidden());
+            const bool non_zero_prefix = std::any_of(new_prefix_latents.begin(), new_prefix_latents.end(),
+                [](const std::vector<float> & row) {
+                    return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
+                });
+            int recovered_count = 0;
+            const bool moved_header = header_first && tools.empty() && turn.prefix.empty() &&
+                                      !header_first_ids.empty();
+            const auto new_post_tokens = build_post_latent(moved_header, recovered_count);
+            if (non_zero_prefix &&
+                static_cast<int>(new_prefix_latents.size()) == last_prefix_len &&
+                new_post_tokens == last_post_latent_tokens) {
+                const llama_token * tail_last = remaining_current.empty() ? nullptr : &remaining_current.back();
+                if (local.shift_rollover_kv(last_prefix_start, last_prefix_len, last_live_start,
+                                            consumed, new_prefix_latents, tail_last, use_mtp)) {
+                    copied = std::max(copied, recovered_count);
+                    ++kv_shift_rollovers;
+                    return;
+                }
+            }
         }
-        const int inst_copy_start = std::max(instruction_start, user_hdr_end);
-        if (archived > inst_copy_start) {
-            local.append(prompt.data() + inst_copy_start, archived - inst_copy_start);
-        }
-        (void)rollover;
-        copied = std::max(copied, static_cast<int>(recovered.size()));
+        ++full_rollovers;
+        apply_parent(true, &remaining_current);
     };
 
     std::vector<std::vector<float>> latents;
     constexpr int prefill_batch = 128;
-    for (int offset = 0, i = 0; offset < archive; ++i) {
-        const int count = (i == 0 && partial) ? partial : chunk;
+    for (int i = common_chunks; i < complete; ++i) {
+        const auto [offset, count] = chunk_spans[static_cast<size_t>(i)];
         latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
-        offset += count;
-        if (i + 1 == complete || latents.size() == prefill_batch) {
+        if (i + 1 == complete || static_cast<int>(latents.size()) == prefill_batch) {
             coarse.prefill_latents(latents, i + 1 == complete);
             latents.clear();
         }
     }
-    if (complete > 0) {
-        apply_parent(false);
+    if (coarse_cache != nullptr) {
+        coarse_cache->chunk_hashes = target_hashes;
+        if (complete > 0 && !reuse_cached_hidden) {
+            coarse_cache->last_hidden = coarse.hidden();
+            coarse_cache->has_last_hidden = true;
+        }
     }
     // The first chunk has no preceding context. It starts directly from the
     // original token embeddings. Later chunks receive only P(prefix) and
     // their own tokens, including during generation.
     std::vector<llama_token> current(prompt.begin() + archive, prompt.end());
-    if (!current.empty()) {
-        local.append(current.data(), current.size());
+    if (complete > 0) {
+        apply_parent(false, &current);
+    } else if (!current.empty()) {
+        local.append(current.data(), static_cast<int>(current.size()));
     }
     local.synchronize();
     const auto prefilled = Clock::now();
@@ -777,13 +1033,21 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
+                if (coarse_cache != nullptr) {
+                    const MerkleHash128 prev = coarse_cache->chunk_hashes.empty()
+                        ? MerkleHash128{} : coarse_cache->chunk_hashes.back();
+                    coarse_cache->chunk_hashes.push_back(
+                        merkle_chunk_hash(prev, current.data(), consumed, hierarchy.fingerprint()));
+                }
                 coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                reuse_cached_hidden = false;
+                if (coarse_cache != nullptr) {
+                    coarse_cache->last_hidden = coarse.hidden();
+                    coarse_cache->has_last_hidden = true;
+                }
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
-                apply_parent(true);
-                if (!current.empty()) {
-                    local.append(current.data(), static_cast<int>(current.size()));
-                }
+                perform_rollover(first_transition, consumed, current);
             } else {
                 local.step(token);
             }
@@ -823,14 +1087,22 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
+                if (coarse_cache != nullptr) {
+                    const MerkleHash128 prev = coarse_cache->chunk_hashes.empty()
+                        ? MerkleHash128{} : coarse_cache->chunk_hashes.back();
+                    coarse_cache->chunk_hashes.push_back(
+                        merkle_chunk_hash(prev, current.data(), consumed, hierarchy.fingerprint()));
+                }
                 coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                reuse_cached_hidden = false;
+                if (coarse_cache != nullptr) {
+                    coarse_cache->last_hidden = coarse.hidden();
+                    coarse_cache->has_last_hidden = true;
+                }
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
-                apply_parent(true);
-                if (!current.empty()) {
-                    local.append(current.data(), static_cast<int>(current.size()));
-                }
+                perform_rollover(first_transition, consumed, current);
                 local_peak = std::max(local_peak, static_cast<int>(local.position));
                 token = sample_next();
                 pending_hidden = local.hidden();
@@ -936,12 +1208,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 const llama_pos keep_pos = pos_before + accepted + 1;
                 if (!local.truncate(keep_pos)) {
                     if (coarse.position > 0) {
-                        apply_parent(has_rolled_over);
+                        apply_parent(has_rolled_over, &current);
                     } else {
                         local.reset();
-                    }
-                    if (!current.empty()) {
-                        local.append(current.data(), static_cast<int>(current.size()));
+                        if (!current.empty()) {
+                            local.append(current.data(), static_cast<int>(current.size()));
+                        }
                     }
                 }
                 token = next_token;
@@ -972,7 +1244,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
             {"global_positions", coarse.position}, {"max_local_positions", local_peak},
             {"copied_archive_tokens", copied}, {"tool_context_tokens", tools.size()},
-            {"active_turn_tokens", turn.prefix.size()}, {"kv_type", compact_kv ? "q8_0" : "f16"}};
+            {"active_turn_tokens", turn.prefix.size()}, {"kv_type", compact_kv ? "q8_0" : "f16"},
+            {"left_aligned_chunks", left_aligned_chunks},
+            {"coarse_cache_hit_chunks", common_chunks},
+            {"coarse_cache_total_chunks", complete},
+            {"kv_shift_rollovers", kv_shift_rollovers},
+            {"full_rollovers", full_rollovers}};
     if (use_mtp) {
         result["mtp_drafted"] = mtp_drafted;
         result["mtp_accepted"] = mtp_accepted;
