@@ -6,6 +6,7 @@ P0_isolated_qa:  memory+[QA]+question → answer (document tokens blocked)
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import sys
 from pathlib import Path
@@ -25,6 +26,88 @@ from photon_adapter.runtime_utils import (
     save_json,
     tokenize_transformers,
 )
+
+DEFAULT_TEACHER_CACHE_MB = 512
+
+
+class BoundedTensorCache:
+    """LRU cache for frozen teacher logits stored in FP16/BF16 pinned CPU RAM."""
+
+    def __init__(self, max_bytes: int = DEFAULT_TEACHER_CACHE_MB * 1024 * 1024,
+                 pin_memory: bool = False) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        self.pin_memory = bool(pin_memory)
+        self._entries: OrderedDict = OrderedDict()
+        self._bytes: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+        self.evictions: int = 0
+
+    @property
+    def current_bytes(self) -> int:
+        return self._bytes
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    @staticmethod
+    def _tensor_nbytes(tensor) -> int:
+        if hasattr(tensor, "numel") and hasattr(tensor, "element_size"):
+            return int(tensor.numel()) * int(tensor.element_size())
+        if hasattr(tensor, "nbytes"):
+            return int(tensor.nbytes)
+        return 0
+
+    def get(self, key, device=None, dtype=None):
+        tensor = self._entries.get(key)
+        if tensor is None:
+            self.misses += 1
+            return None
+        self._entries.move_to_end(key)
+        self.hits += 1
+        if device is not None or dtype is not None:
+            non_blocking = self.pin_memory and getattr(device, "type", None) == "cuda"
+            return tensor.to(device=device, dtype=dtype, non_blocking=non_blocking)
+        return tensor
+
+    def put(self, key, tensor, cache_dtype=None) -> None:
+        if self.max_bytes <= 0:
+            return
+        stored = tensor.detach() if hasattr(tensor, "detach") else tensor
+        if cache_dtype is not None and hasattr(stored, "to"):
+            stored = stored.to(device="cpu", dtype=cache_dtype)
+        elif hasattr(stored, "cpu"):
+            stored = stored.cpu()
+        if self.pin_memory and hasattr(stored, "pin_memory"):
+            try:
+                stored = stored.pin_memory()
+            except RuntimeError:
+                pass
+        nbytes = self._tensor_nbytes(stored)
+        if nbytes > self.max_bytes:
+            return
+        if key in self._entries:
+            self._bytes -= self._tensor_nbytes(self._entries.pop(key))
+        while self._entries and self._bytes + nbytes > self.max_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self._bytes -= self._tensor_nbytes(evicted)
+            self.evictions += 1
+        self._entries[key] = stored
+        self._bytes += nbytes
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._bytes = 0
+
+
+def _build_adamw(torch_mod, params, lr: float, device):
+    """Build AdamW with fused=True on CUDA and clean fallback."""
+    if getattr(device, "type", None) == "cuda":
+        try:
+            return torch_mod.optim.AdamW(params, lr=lr, fused=True)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return torch_mod.optim.AdamW(params, lr=lr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,6 +140,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Conditioning path: soft prompt concat vs memory KV cache")
     parser.add_argument("--init-adapter", type=Path, default=None,
                         help="Warm-start from an existing icae_p0 checkpoint")
+    parser.add_argument("--teacher-cache-mb", type=int, default=DEFAULT_TEACHER_CACHE_MB,
+                        help="LRU byte budget in MiB for FP16/BF16 CPU pinned teacher logit cache (0 disables)")
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument(
         "--select-by",
@@ -155,6 +240,11 @@ def main(argv: list[str] | None = None) -> int:
     }, ensure_ascii=False), flush=True)
 
     embed = model.get_input_embeddings()
+    cache_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+    teacher_logit_cache = BoundedTensorCache(
+        max_bytes=max(0, args.teacher_cache_mb) * 1024 * 1024,
+        pin_memory=(device.type == "cuda"),
+    )
 
     def row_parts(row: dict):
         doc_ids = torch.tensor(row["document_ids"], device=device)
@@ -225,7 +315,8 @@ def main(argv: list[str] | None = None) -> int:
             loss = ae + args.fact_ae_weight * fact
             return {"total": loss, "ae": ae, "qa": loss.new_zeros(()), "kl": loss.new_zeros(())}
         # Isolated QA (+ light AE to keep slots grounded).
-        # Share one student decoder forward pass between CE and KL losses.
+        # Share one student decoder forward pass between CE and KL losses, and
+        # reuse frozen teacher logits from the bounded FP16/BF16 LRU cache.
         prefix = encoder.qa_prefix(memory, q_emb[None])[0]
         if len(r_ids) < 1:
             qa = prefix.new_zeros(())
@@ -236,12 +327,22 @@ def main(argv: list[str] | None = None) -> int:
                 model, student_inputs[None], encoder.lora_modules, past_key_values=past,
             )[0, -len(r_ids):]
             qa = torch.nn.functional.cross_entropy(student_logits.float(), r_ids)
-            teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
-            teacher_emb = embed(teacher_ids)
             response_start = len(doc_ids) + len(q_ids)
+            cache_key = id(row)
+            teacher_logits = teacher_logit_cache.get(cache_key, device=device, dtype=torch.float32)
+            if teacher_logits is None:
+                teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
+                teacher_emb = embed(teacher_ids)
+                set_lora_enabled(encoder.lora_modules, False)
+                with torch.no_grad():
+                    teacher_logits = model(
+                        inputs_embeds=teacher_emb[:-1][None], use_cache=False,
+                    ).logits[0, response_start - 1 : response_start - 1 + len(r_ids)]
+                teacher_logit_cache.put(cache_key, teacher_logits, cache_dtype=cache_dtype)
             kl = isolated_qa_kl(
-                model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
+                model, prefix, None, response_start, r_ids, encoder.lora_modules,
                 past_key_values=past, student_logits=student_logits,
+                teacher_logits=teacher_logits,
             )
         win_ids, win_emb = ae_window(row, doc_ids, doc_emb, step_index)
         ae = ae_full_loss(
@@ -259,13 +360,16 @@ def main(argv: list[str] | None = None) -> int:
 
     @torch.no_grad()
     def eval_stage(stage_name: str) -> dict:
-        totals = {"total": 0.0, "ae": 0.0, "qa": 0.0, "kl": 0.0}
+        totals = {
+            key: torch.zeros((), device=device, dtype=torch.float32)
+            for key in ("total", "ae", "qa", "kl")
+        }
         for index, row in enumerate(validation):
             parts = stage_loss(stage_name, row, step_index=index)
             for key in totals:
-                totals[key] += float(parts[key].detach().item())
+                totals[key] = totals[key] + parts[key].detach().float()
         n = len(validation)
-        return {key: value / n for key, value in totals.items()}
+        return {key: float(value.item()) / n for key, value in totals.items()}
 
     def snapshot_encoder():
         return {
@@ -292,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     for stage in curriculum.stages:
         if stage.steps <= 0:
             continue
-        optimizer = torch.optim.AdamW(params, lr=stage.lr)
+        optimizer = _build_adamw(torch, params, lr=stage.lr, device=device)
         before = eval_stage(stage.name)
         before_sel, before_extra = selection_metric(stage.name, before)
         print(json.dumps({
@@ -305,17 +409,20 @@ def main(argv: list[str] | None = None) -> int:
         }, ensure_ascii=False), flush=True)
         best_sel = before_sel
         stage_best = snapshot_encoder()
+        all_finite = torch.tensor(True, device=device)
         for step in range(stage.steps):
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             row = training[step % len(training)]
             parts = stage_loss(stage.name, row, step_index=step)
             loss = parts["total"]
-            if not torch.isfinite(loss):
-                raise ValueError(f"non-finite loss in {stage.name}")
+            all_finite = all_finite & torch.isfinite(loss.detach())
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             optimizer.step()
             if (step + 1) % args.log_every == 0 or step + 1 == stage.steps:
+                if not bool(all_finite.item()):
+                    raise ValueError(f"non-finite loss in {stage.name}")
+                all_finite = torch.tensor(True, device=device)
                 score = eval_stage(stage.name)
                 sel, extra = selection_metric(stage.name, score)
                 print(json.dumps({

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import sys
 from pathlib import Path
@@ -13,6 +14,88 @@ if str(ROOT) not in sys.path:
 from photon_adapter.data import load_jsonl, split_prompt_sets
 from photon_adapter.encoder import HierarchicalEncoder
 from photon_adapter.injector import ConditionInjector
+
+DEFAULT_TEACHER_CACHE_MB = 512
+
+
+class BoundedTensorCache:
+    """LRU cache for frozen teacher/target tensors stored in FP16/BF16 pinned CPU RAM."""
+
+    def __init__(self, max_bytes: int = DEFAULT_TEACHER_CACHE_MB * 1024 * 1024,
+                 pin_memory: bool = False) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        self.pin_memory = bool(pin_memory)
+        self._entries: OrderedDict = OrderedDict()
+        self._bytes: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+        self.evictions: int = 0
+
+    @property
+    def current_bytes(self) -> int:
+        return self._bytes
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    @staticmethod
+    def _tensor_nbytes(tensor) -> int:
+        if hasattr(tensor, "numel") and hasattr(tensor, "element_size"):
+            return int(tensor.numel()) * int(tensor.element_size())
+        if hasattr(tensor, "nbytes"):
+            return int(tensor.nbytes)
+        return 0
+
+    def get(self, key, device=None, dtype=None):
+        tensor = self._entries.get(key)
+        if tensor is None:
+            self.misses += 1
+            return None
+        self._entries.move_to_end(key)
+        self.hits += 1
+        if device is not None or dtype is not None:
+            non_blocking = self.pin_memory and getattr(device, "type", None) == "cuda"
+            return tensor.to(device=device, dtype=dtype, non_blocking=non_blocking)
+        return tensor
+
+    def put(self, key, tensor, cache_dtype=None) -> None:
+        if self.max_bytes <= 0:
+            return
+        stored = tensor.detach() if hasattr(tensor, "detach") else tensor
+        if cache_dtype is not None and hasattr(stored, "to"):
+            stored = stored.to(device="cpu", dtype=cache_dtype)
+        elif hasattr(stored, "cpu"):
+            stored = stored.cpu()
+        if self.pin_memory and hasattr(stored, "pin_memory"):
+            try:
+                stored = stored.pin_memory()
+            except RuntimeError:
+                pass
+        nbytes = self._tensor_nbytes(stored)
+        if nbytes > self.max_bytes:
+            return
+        if key in self._entries:
+            self._bytes -= self._tensor_nbytes(self._entries.pop(key))
+        while self._entries and self._bytes + nbytes > self.max_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            self._bytes -= self._tensor_nbytes(evicted)
+            self.evictions += 1
+        self._entries[key] = stored
+        self._bytes += nbytes
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._bytes = 0
+
+
+def _build_adamw(torch_mod, params, lr: float, device):
+    """Build AdamW with fused=True on CUDA and clean fallback."""
+    if getattr(device, "type", None) == "cuda":
+        try:
+            return torch_mod.optim.AdamW(params, lr=lr, fused=True)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return torch_mod.optim.AdamW(params, lr=lr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -46,6 +129,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--icae-span", type=int, default=128,
                         help="Prompt token span reconstructed from soft prompts")
     parser.add_argument("--consistency-weight", type=float, default=0.1)
+    parser.add_argument("--teacher-cache-mb", type=int, default=DEFAULT_TEACHER_CACHE_MB,
+                        help="LRU byte budget in MiB for FP16/BF16 CPU pinned teacher target cache (0 disables)")
     parser.add_argument("--log-every", type=int, default=0,
                         help="Print train loss every N steps (0 = steps//10)")
     parser.add_argument("--dry-run", action="store_true",
@@ -183,7 +268,13 @@ def train(args: argparse.Namespace) -> dict:
         width, soft_tokens=args.soft_tokens, kind=args.injector,
     ).to(device)
     params = list(encoder.parameters()) + list(injector.parameters())
-    optimizer = torch.optim.AdamW(params, lr=args.lr)
+    optimizer = _build_adamw(torch, params, lr=args.lr, device=device)
+
+    cache_dtype = torch.bfloat16 if dtype == torch.bfloat16 else torch.float16
+    teacher_target_cache = BoundedTensorCache(
+        max_bytes=max(0, args.teacher_cache_mb) * 1024 * 1024,
+        pin_memory=(device.type == "cuda"),
+    )
 
     def row_loss(row: dict, step_index: int = 0) -> tuple:
         ids = torch.tensor(row["ids"], device=device)
@@ -199,15 +290,20 @@ def train(args: argparse.Namespace) -> dict:
         inputs = torch.cat((conditioned[0], embeds[response_start:-1]), dim=0)
         logits = model(inputs_embeds=inputs[None], use_cache=False).logits[0, -response_len:]
         ntp = F.cross_entropy(logits.float(), ids[response_start:])
-        # Align a coarse reconstruction target from mean-pooled prompt chunks.
-        pad = (-offset) % args.chunk
-        padded = F.pad(prompt_embeds.float(), (0, 0, 0, pad))
-        targets = padded.reshape(-1, args.chunk, width).mean(-2)
-        if targets.shape[0] >= args.soft_tokens:
-            targets = targets[: args.soft_tokens]
-        else:
-            targets = F.pad(targets, (0, 0, 0, args.soft_tokens - targets.shape[0]))
-        recon = F.mse_loss(soft[0].float(), targets.detach())
+        # Align a coarse reconstruction target from mean-pooled prompt chunks (cached in FP16/BF16).
+        cache_key = id(row)
+        targets = teacher_target_cache.get(cache_key, device=device, dtype=torch.float32)
+        if targets is None:
+            pad = (-offset) % args.chunk
+            padded = F.pad(prompt_embeds.float(), (0, 0, 0, pad))
+            targets = padded.reshape(-1, args.chunk, width).mean(-2)
+            if targets.shape[0] >= args.soft_tokens:
+                targets = targets[: args.soft_tokens]
+            else:
+                targets = F.pad(targets, (0, 0, 0, args.soft_tokens - targets.shape[0]))
+            targets = targets.detach()
+            teacher_target_cache.put(cache_key, targets, cache_dtype=cache_dtype)
+        recon = F.mse_loss(soft[0].float(), targets)
         # ICAE-style: soft tokens must let the frozen LLM reconstruct a prompt span.
         span = min(args.icae_span, offset)
         if span >= 2 and args.icae_weight > 0:
@@ -231,15 +327,23 @@ def train(args: argparse.Namespace) -> dict:
 
     @torch.no_grad()
     def eval_nll() -> tuple[float, float, float, float]:
-        total = ntp_sum = recon_sum = icae_sum = 0.0
+        total = torch.zeros((), device=device, dtype=torch.float32)
+        ntp_sum = torch.zeros((), device=device, dtype=torch.float32)
+        recon_sum = torch.zeros((), device=device, dtype=torch.float32)
+        icae_sum = torch.zeros((), device=device, dtype=torch.float32)
         for index, row in enumerate(validation):
             loss, ntp, recon, icae = row_loss(row, step_index=index)
-            total += float(loss.item())
-            ntp_sum += float(ntp.item())
-            recon_sum += float(recon.item())
-            icae_sum += float(icae.item())
+            total = total + loss.detach().float()
+            ntp_sum = ntp_sum + ntp.float()
+            recon_sum = recon_sum + recon.float()
+            icae_sum = icae_sum + icae.float()
         n = len(validation)
-        return total / n, ntp_sum / n, recon_sum / n, icae_sum / n
+        return (
+            float(total.item()) / n,
+            float(ntp_sum.item()) / n,
+            float(recon_sum.item()) / n,
+            float(icae_sum.item()) / n,
+        )
 
     before, before_ntp, before_recon, before_icae = eval_nll()
     print(json.dumps({
@@ -253,16 +357,19 @@ def train(args: argparse.Namespace) -> dict:
         "injector": {k: v.detach().cpu().clone() for k, v in injector.state_dict().items()},
     }
     log_every = args.log_every or max(1, args.steps // 10)
+    all_finite = torch.tensor(True, device=device)
     for step in range(args.steps):
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         row = training[step % len(training)]
         loss, ntp, recon, icae = row_loss(row, step_index=step)
-        if not torch.isfinite(loss):
-            raise ValueError("non-finite encoder training loss")
+        all_finite = all_finite & torch.isfinite(loss.detach())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         optimizer.step()
         if (step + 1) % log_every == 0 or step + 1 == args.steps:
+            if not bool(all_finite.item()):
+                raise ValueError("non-finite encoder training loss")
+            all_finite = torch.tensor(True, device=device)
             score, val_ntp, val_recon, val_icae = eval_nll()
             print(json.dumps({
                 "event": "eval",
