@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <mutex>
+#include <thread>
 #define main shino_worker_main
 #include "convert_unlock.cpp"
 #undef main
@@ -30,6 +32,7 @@ int main(int argc, char ** argv) {
                 return id;
             };
             const TextBoundary normal_boundary{token("<|end_message|>"), token("<|content_thinking|>"), token("<|content_text|>")};
+            const int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
             write_json({{"ready",true}});
             std::string line;
             while (std::getline(std::cin,line)) {
@@ -63,8 +66,8 @@ int main(int argc, char ** argv) {
                         return true;
                     };
                     auto result = reference
-                        ? full_context(runtime.get(), prompt, requested, 8, nullptr, boundary, progress)
-                        : runtime.generate(prompt, requested, 8, nullptr, boundary, progress);
+                        ? full_context(runtime.get(), prompt, requested, threads, nullptr, boundary, progress)
+                        : runtime.generate(prompt, requested, threads, nullptr, boundary, progress);
                     result["seconds"] = std::chrono::duration<double>(Clock::now()-start).count();
                     result["first_seconds"] = first < 0 ? json(nullptr) : json(first);
                     result["input_tokens"] = prompt.size();

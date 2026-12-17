@@ -28,6 +28,9 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -75,6 +78,461 @@ static int argument(const char * value, int min, int max) {
             "integer argument outside the supported range");
     return number;
 }
+
+
+// Hardware-tuned SIMD microkernels (AVX-512F -> AVX2 -> scalar fallback).
+namespace photon_simd {
+
+#ifdef __AVX512F__
+static inline float hsum512_ps(__m512 v) {
+    alignas(64) float lane[16];
+    _mm512_store_ps(lane, v);
+    __m256 lo256 = _mm256_load_ps(lane);
+    __m256 hi256 = _mm256_load_ps(lane + 8);
+    __m256 s8 = _mm256_add_ps(lo256, hi256);
+    __m128 lo = _mm256_castps256_ps128(s8);
+    __m128 hi = _mm256_extractf128_ps(s8, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, sh);
+    return _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(sh, s2)));
+}
+#endif
+
+static inline float dot_f32(const float * __restrict__ a, const float * __restrict__ b, int n) {
+    int i = 0;
+#ifdef __AVX512F__
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps();
+    __m512 acc3 = _mm512_setzero_ps();
+    for (; i + 64 <= n; i += 64) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i),      _mm512_loadu_ps(b + i),      acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), acc1);
+        acc2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 32), _mm512_loadu_ps(b + i + 32), acc2);
+        acc3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 48), _mm512_loadu_ps(b + i + 48), acc3);
+    }
+    acc0 = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+    }
+    float sum = hsum512_ps(acc0);
+#elif defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),      _mm256_loadu_ps(b + i),      acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),  _mm256_loadu_ps(b + i + 8),  acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), acc3);
+    }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, sh);
+    float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(sh, s2)));
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (; i + 4 <= n; i += 4) {
+        s0 += a[i]     * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+#endif
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+static inline float sum_sq_f32(const float * __restrict__ x, int n) {
+    int i = 0;
+#ifdef __AVX512F__
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps();
+    __m512 acc3 = _mm512_setzero_ps();
+    for (; i + 64 <= n; i += 64) {
+        __m512 v0 = _mm512_loadu_ps(x + i);
+        __m512 v1 = _mm512_loadu_ps(x + i + 16);
+        __m512 v2 = _mm512_loadu_ps(x + i + 32);
+        __m512 v3 = _mm512_loadu_ps(x + i + 48);
+        acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm512_fmadd_ps(v1, v1, acc1);
+        acc2 = _mm512_fmadd_ps(v2, v2, acc2);
+        acc3 = _mm512_fmadd_ps(v3, v3, acc3);
+    }
+    acc0 = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        acc0 = _mm512_fmadd_ps(v, v, acc0);
+    }
+    float sum = hsum512_ps(acc0);
+#elif defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        __m256 v0 = _mm256_loadu_ps(x + i);
+        __m256 v1 = _mm256_loadu_ps(x + i + 8);
+        __m256 v2 = _mm256_loadu_ps(x + i + 16);
+        __m256 v3 = _mm256_loadu_ps(x + i + 24);
+        acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+        acc2 = _mm256_fmadd_ps(v2, v2, acc2);
+        acc3 = _mm256_fmadd_ps(v3, v3, acc3);
+    }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        acc0 = _mm256_fmadd_ps(v, v, acc0);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, sh);
+    float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(sh, s2)));
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (; i + 4 <= n; i += 4) {
+        s0 += x[i]     * x[i];
+        s1 += x[i + 1] * x[i + 1];
+        s2 += x[i + 2] * x[i + 2];
+        s3 += x[i + 3] * x[i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+#endif
+    for (; i < n; ++i) {
+        sum += x[i] * x[i];
+    }
+    return sum;
+}
+
+static inline float rms_f32(const float * __restrict__ x, int n) {
+    if (n <= 0) return 0.0f;
+    return std::sqrt(sum_sq_f32(x, n) / static_cast<float>(n));
+}
+
+static inline void rms_norm_mul_f32(float * __restrict__ dst, const float * __restrict__ weight, int n, float eps) {
+    const float inv_rms = 1.0f / std::sqrt(sum_sq_f32(dst, n) / static_cast<float>(n) + eps);
+    int i = 0;
+#ifdef __AVX512F__
+    const __m512 v_inv = _mm512_set1_ps(inv_rms);
+    for (; i + 64 <= n; i += 64) {
+        _mm512_storeu_ps(dst + i,      _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(dst + i),      v_inv), _mm512_loadu_ps(weight + i)));
+        _mm512_storeu_ps(dst + i + 16, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(dst + i + 16), v_inv), _mm512_loadu_ps(weight + i + 16)));
+        _mm512_storeu_ps(dst + i + 32, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(dst + i + 32), v_inv), _mm512_loadu_ps(weight + i + 32)));
+        _mm512_storeu_ps(dst + i + 48, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(dst + i + 48), v_inv), _mm512_loadu_ps(weight + i + 48)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(dst + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(dst + i), v_inv), _mm512_loadu_ps(weight + i)));
+    }
+#elif defined(__AVX2__)
+    const __m256 v_inv = _mm256_set1_ps(inv_rms);
+    for (; i + 32 <= n; i += 32) {
+        _mm256_storeu_ps(dst + i,      _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(dst + i),      v_inv), _mm256_loadu_ps(weight + i)));
+        _mm256_storeu_ps(dst + i + 8,  _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(dst + i + 8),  v_inv), _mm256_loadu_ps(weight + i + 8)));
+        _mm256_storeu_ps(dst + i + 16, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(dst + i + 16), v_inv), _mm256_loadu_ps(weight + i + 16)));
+        _mm256_storeu_ps(dst + i + 24, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(dst + i + 24), v_inv), _mm256_loadu_ps(weight + i + 24)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(dst + i), v_inv), _mm256_loadu_ps(weight + i)));
+    }
+#endif
+    for (; i < n; ++i) {
+        dst[i] = dst[i] * inv_rms * weight[i];
+    }
+}
+
+static inline void scale_f32(float * __restrict__ x, float alpha, int n) {
+    int i = 0;
+#ifdef __AVX512F__
+    const __m512 va = _mm512_set1_ps(alpha);
+    for (; i + 64 <= n; i += 64) {
+        _mm512_storeu_ps(x + i,      _mm512_mul_ps(_mm512_loadu_ps(x + i),      va));
+        _mm512_storeu_ps(x + i + 16, _mm512_mul_ps(_mm512_loadu_ps(x + i + 16), va));
+        _mm512_storeu_ps(x + i + 32, _mm512_mul_ps(_mm512_loadu_ps(x + i + 32), va));
+        _mm512_storeu_ps(x + i + 48, _mm512_mul_ps(_mm512_loadu_ps(x + i + 48), va));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(x + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), va));
+    }
+#elif defined(__AVX2__)
+    const __m256 va = _mm256_set1_ps(alpha);
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), va));
+    }
+#endif
+    for (; i < n; ++i) {
+        x[i] *= alpha;
+    }
+}
+
+static inline void axpy_f32(float * __restrict__ y, const float * __restrict__ x, float alpha, int n) {
+    int i = 0;
+#ifdef __AVX512F__
+    const __m512 va = _mm512_set1_ps(alpha);
+    for (; i + 64 <= n; i += 64) {
+        _mm512_storeu_ps(y + i,      _mm512_fmadd_ps(_mm512_loadu_ps(x + i),      va, _mm512_loadu_ps(y + i)));
+        _mm512_storeu_ps(y + i + 16, _mm512_fmadd_ps(_mm512_loadu_ps(x + i + 16), va, _mm512_loadu_ps(y + i + 16)));
+        _mm512_storeu_ps(y + i + 32, _mm512_fmadd_ps(_mm512_loadu_ps(x + i + 32), va, _mm512_loadu_ps(y + i + 32)));
+        _mm512_storeu_ps(y + i + 48, _mm512_fmadd_ps(_mm512_loadu_ps(x + i + 48), va, _mm512_loadu_ps(y + i + 48)));
+    }
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(y + i, _mm512_fmadd_ps(_mm512_loadu_ps(x + i), va, _mm512_loadu_ps(y + i)));
+    }
+#elif defined(__AVX2__)
+    const __m256 va = _mm256_set1_ps(alpha);
+    for (; i + 32 <= n; i += 32) {
+        _mm256_storeu_ps(y + i,      _mm256_fmadd_ps(_mm256_loadu_ps(x + i),      va, _mm256_loadu_ps(y + i)));
+        _mm256_storeu_ps(y + i + 8,  _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 8),  va, _mm256_loadu_ps(y + i + 8)));
+        _mm256_storeu_ps(y + i + 16, _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 16), va, _mm256_loadu_ps(y + i + 16)));
+        _mm256_storeu_ps(y + i + 24, _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 24), va, _mm256_loadu_ps(y + i + 24)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(_mm256_loadu_ps(x + i), va, _mm256_loadu_ps(y + i)));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] += alpha * x[i];
+    }
+}
+
+static inline void fma_gate_bias_f32(float * __restrict__ out, const float * __restrict__ p,
+                                     const float * __restrict__ gate, const float * __restrict__ bias, int n) {
+    int i = 0;
+#ifdef __AVX512F__
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_fmadd_ps(_mm512_loadu_ps(p + i), _mm512_loadu_ps(gate + i), _mm512_loadu_ps(bias + i));
+        _mm512_storeu_ps(out + i, v);
+    }
+#elif defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_fmadd_ps(_mm256_loadu_ps(p + i), _mm256_loadu_ps(gate + i), _mm256_loadu_ps(bias + i));
+        _mm256_storeu_ps(out + i, v);
+    }
+#endif
+    for (; i < n; ++i) {
+        out[i] = p[i] * gate[i] + bias[i];
+    }
+}
+
+static inline void fma_gate_exp_bias_f32(float * __restrict__ out, const float * __restrict__ p,
+                                         const float * __restrict__ gate, const float * __restrict__ exp_v,
+                                         const float * __restrict__ bias, int n) {
+    int i = 0;
+#ifdef __AVX512F__
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_fmadd_ps(_mm512_loadu_ps(p + i), _mm512_loadu_ps(gate + i),
+                                   _mm512_add_ps(_mm512_loadu_ps(exp_v + i), _mm512_loadu_ps(bias + i)));
+        _mm512_storeu_ps(out + i, v);
+    }
+#elif defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_fmadd_ps(_mm256_loadu_ps(p + i), _mm256_loadu_ps(gate + i),
+                                   _mm256_add_ps(_mm256_loadu_ps(exp_v + i), _mm256_loadu_ps(bias + i)));
+        _mm256_storeu_ps(out + i, v);
+    }
+#endif
+    for (; i < n; ++i) {
+        out[i] = p[i] * gate[i] + exp_v[i] + bias[i];
+    }
+}
+
+static inline std::vector<float> transpose_f32(const float * src, int rows, int cols) {
+    std::vector<float> dst(static_cast<size_t>(rows) * cols);
+    for (int r = 0; r < rows; ++r) {
+        const float * srow = src + static_cast<size_t>(r) * cols;
+        for (int c = 0; c < cols; ++c) {
+            dst[static_cast<size_t>(c) * rows + r] = srow[c];
+        }
+    }
+    return dst;
+}
+
+// 4-row blocked SIMD FMA GEMV for wide-K matrices: y[rows] = W[rows, cols] * x[cols].
+static inline void matvec_4row_f32(const float * __restrict__ W, const float * __restrict__ x,
+                                   float * __restrict__ y, int rows, int cols) {
+    int r = 0;
+#ifdef __AVX512F__
+    for (; r + 4 <= rows; r += 4) {
+        const float * __restrict__ w0 = W + static_cast<size_t>(r)     * cols;
+        const float * __restrict__ w1 = W + static_cast<size_t>(r + 1) * cols;
+        const float * __restrict__ w2 = W + static_cast<size_t>(r + 2) * cols;
+        const float * __restrict__ w3 = W + static_cast<size_t>(r + 3) * cols;
+        __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps();
+        __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps();
+        __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps();
+        __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps();
+        int k = 0;
+        for (; k + 32 <= cols; k += 32) {
+            __m512 x0 = _mm512_loadu_ps(x + k);
+            __m512 x1 = _mm512_loadu_ps(x + k + 16);
+            a00 = _mm512_fmadd_ps(_mm512_loadu_ps(w0 + k),      x0, a00);
+            a01 = _mm512_fmadd_ps(_mm512_loadu_ps(w0 + k + 16), x1, a01);
+            a10 = _mm512_fmadd_ps(_mm512_loadu_ps(w1 + k),      x0, a10);
+            a11 = _mm512_fmadd_ps(_mm512_loadu_ps(w1 + k + 16), x1, a11);
+            a20 = _mm512_fmadd_ps(_mm512_loadu_ps(w2 + k),      x0, a20);
+            a21 = _mm512_fmadd_ps(_mm512_loadu_ps(w2 + k + 16), x1, a21);
+            a30 = _mm512_fmadd_ps(_mm512_loadu_ps(w3 + k),      x0, a30);
+            a31 = _mm512_fmadd_ps(_mm512_loadu_ps(w3 + k + 16), x1, a31);
+        }
+        a00 = _mm512_add_ps(a00, a01);
+        a10 = _mm512_add_ps(a10, a11);
+        a20 = _mm512_add_ps(a20, a21);
+        a30 = _mm512_add_ps(a30, a31);
+        for (; k + 16 <= cols; k += 16) {
+            __m512 x0 = _mm512_loadu_ps(x + k);
+            a00 = _mm512_fmadd_ps(_mm512_loadu_ps(w0 + k), x0, a00);
+            a10 = _mm512_fmadd_ps(_mm512_loadu_ps(w1 + k), x0, a10);
+            a20 = _mm512_fmadd_ps(_mm512_loadu_ps(w2 + k), x0, a20);
+            a30 = _mm512_fmadd_ps(_mm512_loadu_ps(w3 + k), x0, a30);
+        }
+        float s0 = hsum512_ps(a00);
+        float s1 = hsum512_ps(a10);
+        float s2 = hsum512_ps(a20);
+        float s3 = hsum512_ps(a30);
+        for (; k < cols; ++k) {
+            const float xk = x[k];
+            s0 += w0[k] * xk;
+            s1 += w1[k] * xk;
+            s2 += w2[k] * xk;
+            s3 += w3[k] * xk;
+        }
+        y[r]     = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+#elif defined(__AVX2__)
+    for (; r + 4 <= rows; r += 4) {
+        const float * __restrict__ w0 = W + static_cast<size_t>(r)     * cols;
+        const float * __restrict__ w1 = W + static_cast<size_t>(r + 1) * cols;
+        const float * __restrict__ w2 = W + static_cast<size_t>(r + 2) * cols;
+        const float * __restrict__ w3 = W + static_cast<size_t>(r + 3) * cols;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        int k = 0;
+        for (; k + 8 <= cols; k += 8) {
+            __m256 x0 = _mm256_loadu_ps(x + k);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), x0, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), x0, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), x0, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), x0, a3);
+        }
+        auto hsum256 = [](__m256 v) {
+            __m128 lo = _mm256_castps256_ps128(v);
+            __m128 hi = _mm256_extractf128_ps(v, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            __m128 sh = _mm_movehdup_ps(s4);
+            __m128 s2 = _mm_add_ps(s4, sh);
+            return _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(sh, s2)));
+        };
+        float s0 = hsum256(a0), s1 = hsum256(a1), s2 = hsum256(a2), s3 = hsum256(a3);
+        for (; k < cols; ++k) {
+            const float xk = x[k];
+            s0 += w0[k] * xk;
+            s1 += w1[k] * xk;
+            s2 += w2[k] * xk;
+            s3 += w3[k] * xk;
+        }
+        y[r]     = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+#endif
+    for (; r < rows; ++r) {
+        y[r] = dot_f32(W + static_cast<size_t>(r) * cols, x, cols);
+    }
+}
+
+// L1d-tiled transposed AXPY GEMV for tall-narrow matrices:
+// W_T has shape [in_cols, out_rows] (row-major). Computes y[out_rows] = sum_k x[k] * W_T[k, :].
+static inline void matvec_transposed_tiled_f32(const float * __restrict__ W_T,
+                                               const float * __restrict__ x,
+                                               float * __restrict__ y,
+                                               int out_rows, int in_cols) {
+    if (out_rows <= 0) return;
+    if (in_cols <= 0) {
+        std::fill_n(y, out_rows, 0.0f);
+        return;
+    }
+    constexpr int kTileM = 256;
+    for (int m0 = 0; m0 < out_rows; m0 += kTileM) {
+        const int m1 = std::min(out_rows, m0 + kTileM);
+        const int tile_len = m1 - m0;
+        float * __restrict__ yt = y + m0;
+        std::fill_n(yt, tile_len, 0.0f);
+
+        int k = 0;
+#ifdef __AVX512F__
+        for (; k + 4 <= in_cols; k += 4) {
+            const __m512 x0 = _mm512_set1_ps(x[k]);
+            const __m512 x1 = _mm512_set1_ps(x[k + 1]);
+            const __m512 x2 = _mm512_set1_ps(x[k + 2]);
+            const __m512 x3 = _mm512_set1_ps(x[k + 3]);
+            const float * __restrict__ r0 = W_T + static_cast<size_t>(k)     * out_rows + m0;
+            const float * __restrict__ r1 = W_T + static_cast<size_t>(k + 1) * out_rows + m0;
+            const float * __restrict__ r2 = W_T + static_cast<size_t>(k + 2) * out_rows + m0;
+            const float * __restrict__ r3 = W_T + static_cast<size_t>(k + 3) * out_rows + m0;
+            int m = 0;
+            for (; m + 16 <= tile_len; m += 16) {
+                __m512 acc = _mm512_loadu_ps(yt + m);
+                acc = _mm512_fmadd_ps(x0, _mm512_loadu_ps(r0 + m), acc);
+                acc = _mm512_fmadd_ps(x1, _mm512_loadu_ps(r1 + m), acc);
+                acc = _mm512_fmadd_ps(x2, _mm512_loadu_ps(r2 + m), acc);
+                acc = _mm512_fmadd_ps(x3, _mm512_loadu_ps(r3 + m), acc);
+                _mm512_storeu_ps(yt + m, acc);
+            }
+            for (; m < tile_len; ++m) {
+                yt[m] += x[k] * r0[m] + x[k + 1] * r1[m] + x[k + 2] * r2[m] + x[k + 3] * r3[m];
+            }
+        }
+#elif defined(__AVX2__)
+        for (; k + 4 <= in_cols; k += 4) {
+            const __m256 x0 = _mm256_set1_ps(x[k]);
+            const __m256 x1 = _mm256_set1_ps(x[k + 1]);
+            const __m256 x2 = _mm256_set1_ps(x[k + 2]);
+            const __m256 x3 = _mm256_set1_ps(x[k + 3]);
+            const float * __restrict__ r0 = W_T + static_cast<size_t>(k)     * out_rows + m0;
+            const float * __restrict__ r1 = W_T + static_cast<size_t>(k + 1) * out_rows + m0;
+            const float * __restrict__ r2 = W_T + static_cast<size_t>(k + 2) * out_rows + m0;
+            const float * __restrict__ r3 = W_T + static_cast<size_t>(k + 3) * out_rows + m0;
+            int m = 0;
+            for (; m + 8 <= tile_len; m += 8) {
+                __m256 acc = _mm256_loadu_ps(yt + m);
+                acc = _mm256_fmadd_ps(x0, _mm256_loadu_ps(r0 + m), acc);
+                acc = _mm256_fmadd_ps(x1, _mm256_loadu_ps(r1 + m), acc);
+                acc = _mm256_fmadd_ps(x2, _mm256_loadu_ps(r2 + m), acc);
+                acc = _mm256_fmadd_ps(x3, _mm256_loadu_ps(r3 + m), acc);
+                _mm256_storeu_ps(yt + m, acc);
+            }
+            for (; m < tile_len; ++m) {
+                yt[m] += x[k] * r0[m] + x[k + 1] * r1[m] + x[k + 2] * r2[m] + x[k + 3] * r3[m];
+            }
+        }
+#endif
+        for (; k < in_cols; ++k) {
+            axpy_f32(yt, W_T + static_cast<size_t>(k) * out_rows + m0, x[k], tile_len);
+        }
+    }
+}
+
+} // namespace photon_simd
 
 // Read only the GGUF directory. Each embedding row is read on demand from the
 // same file that supplies the original quantized MoE and attention tensors.
@@ -132,6 +590,67 @@ public:
             ? nullptr : ggml_get_type_traits(embedding_type)->to_float;
         require(embedding_type == GGML_TYPE_F32 || embedding_to_float != nullptr,
                 "unsupported token embedding quantization");
+
+        // Cache token_embd_norm and output projection tensor offsets from this single GGUF header parse
+        // to eliminate redundant full-GGUF header re-parses in ensure_embedding_norm / ensure_output_projection.
+        const size_t data_offset = gguf_get_data_offset(header.get());
+        if (inkling_input) {
+            const auto norm_idx = gguf_find_tensor(header.get(), "token_embd_norm.weight");
+            const auto eps_key = gguf_find_key(header.get(), "inkling2_loop.attention.layer_norm_rms_epsilon");
+            if (norm_idx >= 0 && gguf_get_tensor_ne(header.get(), norm_idx)[0] == width &&
+                gguf_get_tensor_ne(header.get(), norm_idx)[1] == 1 &&
+                eps_key >= 0 && gguf_get_kv_type(header.get(), eps_key) == GGUF_TYPE_FLOAT32) {
+                const auto ntype = gguf_get_tensor_type(header.get(), norm_idx);
+                const size_t noff = data_offset + gguf_get_tensor_offset(header.get(), norm_idx);
+                const size_t nbytes = ggml_row_size(ntype, width);
+                const float eps_val = gguf_get_val_f32(header.get(), eps_key);
+                if (noff <= file_size && nbytes <= file_size - noff &&
+                    std::isfinite(eps_val) && eps_val > 0.0f) {
+                    norm_meta_cached = true;
+                    norm_type = ntype;
+                    norm_offset = noff;
+                    norm_bytes = nbytes;
+                    embedding_epsilon = eps_val;
+                }
+            }
+        }
+        {
+            int64_t out_idx = gguf_find_tensor(header.get(), "output.weight");
+            if (out_idx < 0) {
+                out_idx = gguf_find_tensor(header.get(), "token_embd.weight");
+            }
+            if (out_idx >= 0) {
+                const auto * oshape = gguf_get_tensor_ne(header.get(), out_idx);
+                if (oshape[0] == width && oshape[1] > 0 && oshape[2] == 1 && oshape[3] == 1) {
+                    const ggml_type ow_type = gguf_get_tensor_type(header.get(), out_idx);
+                    const int64_t orows = oshape[1];
+                    const size_t ow_offset = data_offset + gguf_get_tensor_offset(header.get(), out_idx);
+                    const size_t ow_bytes = ggml_row_size(ow_type, width) * static_cast<size_t>(orows);
+                    if (ow_offset <= file_size && ow_bytes <= file_size - ow_offset) {
+                        out_meta_cached = true;
+                        out_w_type = ow_type;
+                        out_rows = orows;
+                        out_w_offset = ow_offset;
+                        out_w_bytes = ow_bytes;
+                        const int64_t bias_idx = gguf_find_tensor(header.get(), "output.bias");
+                        if (bias_idx >= 0) {
+                            const auto * bshape = gguf_get_tensor_ne(header.get(), bias_idx);
+                            if (bshape[0] == orows && bshape[1] == 1 && bshape[2] == 1 && bshape[3] == 1) {
+                                const ggml_type btype = gguf_get_tensor_type(header.get(), bias_idx);
+                                const size_t boff = data_offset + gguf_get_tensor_offset(header.get(), bias_idx);
+                                const size_t bbytes = ggml_row_size(btype, orows);
+                                if (boff <= file_size && bbytes <= file_size - boff) {
+                                    has_out_bias = true;
+                                    out_bias_type = btype;
+                                    out_bias_offset = boff;
+                                    out_bias_bytes = bbytes;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 #ifndef _WIN32
         mapped_fd = ::open(this->path.c_str(), O_RDONLY);
         if (mapped_fd >= 0) {
@@ -181,14 +700,7 @@ public:
         }
         ensure_embedding_norm();
         embedding_into(token, dst);
-        double squared = 0.0;
-        for (int column = 0; column < width; ++column) {
-            squared += static_cast<double>(dst[column] * dst[column]);
-        }
-        const auto inverse_rms = 1.0f / std::sqrt(static_cast<float>(squared / width) + embedding_epsilon);
-        for (int column = 0; column < width; ++column) {
-            dst[column] = dst[column] * inverse_rms * embedding_norm[column];
-        }
+        photon_simd::rms_norm_mul_f32(dst, embedding_norm.data(), width, embedding_epsilon);
     }
 
     std::vector<float> normalized_embedding(llama_token token) {
@@ -198,31 +710,28 @@ public:
     }
 
     void ensure_embedding_norm() {
-        if (embedding_norm.empty()) {
-            std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
-                gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
-            require(bool(header), "could not read token normalization metadata");
-            const auto norm = gguf_find_tensor(header.get(), "token_embd_norm.weight");
-            const auto eps = gguf_find_key(header.get(), "inkling2_loop.attention.layer_norm_rms_epsilon");
-            require(norm >= 0 && gguf_get_tensor_ne(header.get(), norm)[0] == width &&
-                        gguf_get_tensor_ne(header.get(), norm)[1] == 1 &&
-                        eps >= 0 && gguf_get_kv_type(header.get(), eps) == GGUF_TYPE_FLOAT32,
-                    "invalid source token normalization");
-            const auto type = gguf_get_tensor_type(header.get(), norm);
-            std::vector<char> data(ggml_row_size(type, width));
-            file.seekg(gguf_get_data_offset(header.get()) + gguf_get_tensor_offset(header.get(), norm));
+        if (!embedding_norm.empty()) {
+            return;
+        }
+        require(norm_meta_cached, "invalid source token normalization");
+        const void * src = nullptr;
+        std::vector<char> data;
+        if (mapped_base != nullptr) {
+            src = mapped_base + norm_offset;
+        } else {
+            data.resize(norm_bytes);
+            file.clear();
+            file.seekg(static_cast<std::streamoff>(norm_offset));
             require(bool(file.read(data.data(), data.size())), "could not read source token normalization");
-            embedding_norm.resize(width);
-            if (type == GGML_TYPE_F32) {
-                std::memcpy(embedding_norm.data(), data.data(), data.size());
-            } else {
-                const auto convert = ggml_get_type_traits(type)->to_float;
-                require(convert != nullptr, "unsupported source token normalization type");
-                convert(data.data(), embedding_norm.data(), width);
-            }
-            embedding_epsilon = gguf_get_val_f32(header.get(), eps);
-            require(std::isfinite(embedding_epsilon) && embedding_epsilon > 0,
-                    "invalid source token normalization epsilon");
+            src = data.data();
+        }
+        embedding_norm.resize(width);
+        if (norm_type == GGML_TYPE_F32) {
+            std::memcpy(embedding_norm.data(), src, norm_bytes);
+        } else {
+            const auto convert = ggml_get_type_traits(norm_type)->to_float;
+            require(convert != nullptr, "unsupported source token normalization type");
+            convert(src, embedding_norm.data(), width);
         }
     }
 
@@ -242,10 +751,9 @@ public:
 #endif
     }
 
-    std::vector<std::vector<float>> project_logits(const std::vector<float> & hiddens,
-                                                   int count, int vocabulary, int threads) {
-        require(count > 0 && hiddens.size() == static_cast<size_t>(count) * width,
-                "invalid MTP hidden batch size");
+    std::vector<std::vector<float>> project_logits_ptr(const float * hiddens,
+                                                       int count, int vocabulary, int threads) {
+        require(count > 0 && hiddens != nullptr, "invalid MTP hidden batch size");
         ensure_output_projection(prefer_gpu_projection);
         require(vocabulary > 0 && vocabulary <= out_rows, "output projection vocabulary mismatch");
         if (out_set_n_threads && out_threads != threads) {
@@ -274,7 +782,7 @@ public:
                     "could not allocate MTP projection compute graph");
             out_graph_count = count;
         }
-        ggml_backend_tensor_set(out_input, hiddens.data(), 0,
+        ggml_backend_tensor_set(out_input, hiddens, 0,
                                 static_cast<size_t>(count) * width * sizeof(float));
         require(ggml_backend_graph_compute(out_backend, out_graph) == GGML_STATUS_SUCCESS,
                 "MTP output projection compute failed");
@@ -289,6 +797,100 @@ public:
         return result;
     }
 
+    std::vector<std::vector<float>> project_logits(const std::vector<float> & hiddens,
+                                                   int count, int vocabulary, int threads) {
+        require(count > 0 && hiddens.size() == static_cast<size_t>(count) * width,
+                "invalid MTP hidden batch size");
+        return project_logits_ptr(hiddens.data(), count, vocabulary, threads);
+    }
+
+    // Computes collapsed bilinear matrices M_s = W_out * U_s in R^{vocabulary x mtp_rank}
+    // for each MTP step s, plus optional float32 output bias.
+    bool compute_collapsed_mtp(const std::vector<float> & mtp_up, int mtp_steps, int mtp_rank,
+                               int vocabulary, int threads,
+                               std::vector<float> & collapsed_out,
+                               std::vector<float> & bias_out) {
+        if (mtp_steps <= 0 || mtp_rank <= 0 || vocabulary <= 0 || !out_meta_cached) {
+            return false;
+        }
+        ensure_output_projection(false);
+        if (vocabulary > out_rows) {
+            return false;
+        }
+        if (out_set_n_threads && out_threads != threads) {
+            out_set_n_threads(out_backend, threads);
+            out_threads = threads;
+        }
+        // Read output bias (if present) into bias_out.
+        bias_out.clear();
+        if (has_out_bias) {
+            bias_out.resize(static_cast<size_t>(vocabulary));
+            const void * src = nullptr;
+            std::vector<char> tmp;
+            if (mapped_base != nullptr) {
+                src = mapped_base + out_bias_offset;
+            } else {
+                tmp.resize(out_bias_bytes);
+                file.clear();
+                file.seekg(static_cast<std::streamoff>(out_bias_offset));
+                if (!file.read(tmp.data(), tmp.size())) return false;
+                src = tmp.data();
+            }
+            if (out_bias_type == GGML_TYPE_F32) {
+                std::memcpy(bias_out.data(), src, static_cast<size_t>(vocabulary) * sizeof(float));
+            } else {
+                const auto convert = ggml_get_type_traits(out_bias_type)->to_float;
+                if (!convert) return false;
+                std::vector<float> full_bias(static_cast<size_t>(out_rows));
+                convert(src, full_bias.data(), out_rows);
+                std::memcpy(bias_out.data(), full_bias.data(), static_cast<size_t>(vocabulary) * sizeof(float));
+            }
+        }
+
+        // Build a lightweight one-shot graph computing W_out * U_s (no bias) for each step.
+        std::vector<uint8_t> gmeta(ggml_tensor_overhead() * 8 + ggml_graph_overhead(), 0);
+        ggml_init_params gparams{gmeta.size(), gmeta.data(), true};
+        ggml_context * gctx = ggml_init(gparams);
+        if (!gctx) return false;
+        ggml_tensor * g_in = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, width, mtp_rank);
+        ggml_set_input(g_in);
+        ggml_tensor * g_out = ggml_mul_mat(gctx, out_weight, g_in);
+        ggml_set_output(g_out);
+        ggml_cgraph * graph = ggml_new_graph(gctx);
+        ggml_build_forward_expand(graph, g_out);
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(out_backend));
+        if (!alloc || !ggml_gallocr_alloc_graph(alloc, graph)) {
+            if (alloc) ggml_gallocr_free(alloc);
+            ggml_free(gctx);
+            return false;
+        }
+
+        collapsed_out.resize(static_cast<size_t>(mtp_steps) * vocabulary * mtp_rank);
+        std::vector<float> raw_out(static_cast<size_t>(mtp_rank) * out_rows);
+        for (int s = 0; s < mtp_steps; ++s) {
+            const float * u_s = mtp_up.data() + static_cast<size_t>(s) * width * mtp_rank;
+            auto u_t = photon_simd::transpose_f32(u_s, width, mtp_rank);
+            ggml_backend_tensor_set(g_in, u_t.data(), 0, u_t.size() * sizeof(float));
+            if (ggml_backend_graph_compute(out_backend, graph) != GGML_STATUS_SUCCESS) {
+                ggml_gallocr_free(alloc);
+                ggml_free(gctx);
+                return false;
+            }
+            ggml_backend_tensor_get(g_out, raw_out.data(), 0, raw_out.size() * sizeof(float));
+            // Transpose [mtp_rank, out_rows] -> [vocabulary, mtp_rank] for row-major M_s.
+            float * dst = collapsed_out.data() + static_cast<size_t>(s) * vocabulary * mtp_rank;
+            for (int k = 0; k < mtp_rank; ++k) {
+                const float * col = raw_out.data() + static_cast<size_t>(k) * out_rows;
+                for (int v = 0; v < vocabulary; ++v) {
+                    dst[static_cast<size_t>(v) * mtp_rank + k] = col[v];
+                }
+            }
+        }
+        ggml_gallocr_free(alloc);
+        ggml_free(gctx);
+        return true;
+    }
+
     fs::path path;
     int width = 0;
     bool token_conditioned = false;
@@ -300,40 +902,7 @@ private:
         if (out_weight) {
             return;
         }
-        std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
-            gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
-        require(bool(header), "could not read GGUF metadata for MTP output projection");
-        int64_t index = gguf_find_tensor(header.get(), "output.weight");
-        if (index < 0) {
-            index = gguf_find_tensor(header.get(), "token_embd.weight");
-        }
-        require(index >= 0, "GGUF has neither output.weight nor token_embd.weight");
-        const auto * shape = gguf_get_tensor_ne(header.get(), index);
-        require(shape[0] == width && shape[1] > 0 && shape[2] == 1 && shape[3] == 1,
-                "unsupported output projection shape");
-        const ggml_type w_type = gguf_get_tensor_type(header.get(), index);
-        out_rows = shape[1];
-        const size_t data_offset = gguf_get_data_offset(header.get());
-        const size_t w_offset = data_offset + gguf_get_tensor_offset(header.get(), index);
-        const size_t w_bytes = ggml_row_size(w_type, width) * static_cast<size_t>(out_rows);
-        const auto file_size = fs::file_size(path);
-        require(w_offset <= file_size && w_bytes <= file_size - w_offset,
-                "output projection tensor extends beyond GGUF");
-
-        const int64_t bias_index = gguf_find_tensor(header.get(), "output.bias");
-        size_t bias_offset = 0;
-        size_t bias_bytes = 0;
-        ggml_type bias_type = GGML_TYPE_F32;
-        if (bias_index >= 0) {
-            const auto * bshape = gguf_get_tensor_ne(header.get(), bias_index);
-            require(bshape[0] == out_rows && bshape[1] == 1 && bshape[2] == 1 && bshape[3] == 1,
-                    "unsupported output.bias shape");
-            bias_type = gguf_get_tensor_type(header.get(), bias_index);
-            bias_offset = data_offset + gguf_get_tensor_offset(header.get(), bias_index);
-            bias_bytes = ggml_row_size(bias_type, out_rows);
-            require(bias_offset <= file_size && bias_bytes <= file_size - bias_offset,
-                    "output bias tensor extends beyond GGUF");
-        }
+        require(out_meta_cached, "GGUF has neither output.weight nor token_embd.weight");
 
         ggml_backend_dev_t dev = nullptr;
         if (prefer_gpu) {
@@ -358,14 +927,18 @@ private:
         ggml_init_params wparams{ggml_tensor_overhead() * 4, nullptr, true};
         out_ctx = ggml_init(wparams);
         require(out_ctx != nullptr, "could not initialize MTP weight context");
-        out_weight = ggml_new_tensor_2d(out_ctx, w_type, width, out_rows);
-        if (bias_index >= 0) {
-            out_bias = ggml_new_tensor_1d(out_ctx, bias_type, out_rows);
+        out_weight = ggml_new_tensor_2d(out_ctx, out_w_type, width, out_rows);
+        if (has_out_bias) {
+            out_bias = ggml_new_tensor_1d(out_ctx, out_bias_type, out_rows);
         }
         out_buffer = ggml_backend_alloc_ctx_tensors(out_ctx, out_backend);
         require(out_buffer != nullptr, "could not allocate MTP output projection weights");
 
         const auto load_tensor = [&](ggml_tensor * tensor, size_t file_offset, size_t total_bytes) {
+            if (mapped_base != nullptr) {
+                ggml_backend_tensor_set(tensor, mapped_base + file_offset, 0, total_bytes);
+                return;
+            }
             file.clear();
             file.seekg(static_cast<std::streamoff>(file_offset));
             constexpr size_t chunk_bytes = 4 * 1024 * 1024;
@@ -379,9 +952,9 @@ private:
                 copied += step_bytes;
             }
         };
-        load_tensor(out_weight, w_offset, w_bytes);
+        load_tensor(out_weight, out_w_offset, out_w_bytes);
         if (out_bias) {
-            load_tensor(out_bias, bias_offset, bias_bytes);
+            load_tensor(out_bias, out_bias_offset, out_bias_bytes);
         }
     }
 
@@ -414,6 +987,18 @@ private:
     ggml_tensor * out_logits = nullptr;
     int out_graph_count = 0;
     std::vector<float> out_flat;
+    bool norm_meta_cached = false;
+    ggml_type norm_type{};
+    size_t norm_offset = 0;
+    size_t norm_bytes = 0;
+    bool out_meta_cached = false;
+    ggml_type out_w_type{};
+    size_t out_w_offset = 0;
+    size_t out_w_bytes = 0;
+    bool has_out_bias = false;
+    ggml_type out_bias_type{};
+    size_t out_bias_offset = 0;
+    size_t out_bias_bytes = 0;
 };
 
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
@@ -793,12 +1378,16 @@ public:
         return true;
     }
 
-    void step(const std::vector<float> & state) {
-        require(static_cast<int>(state.size()) == width, "latent width mismatch");
+    void step(const float * state, int n) {
+        require(state != nullptr && n == width, "latent width mismatch");
         llama_batch_ext_clear(batch.get());
-        const llama_embd embedding{state.data(), 1, state.size()};
+        const llama_embd embedding{state, 1, static_cast<size_t>(n)};
         attach(llama_batch_ext_add_embd(batch.get(), 0, embedding));
         evaluate(0);
+    }
+
+    void step(const std::vector<float> & state) {
+        step(state.data(), static_cast<int>(state.size()));
     }
 
     void append_latents(const std::vector<std::vector<float>> & states) {
@@ -838,6 +1427,30 @@ public:
         llama_set_embeddings(ctx.get(), return_hidden && !use_projected_hidden);
         if (single_output_tail) {
             step(states.back());
+        }
+    }
+
+    void prefill_latents_flat(const float * states, int count, bool final_batch, bool return_hidden = true) {
+        require(states != nullptr && count > 0, "empty latent prefill batch");
+        const bool single_output_tail = final_batch && (!fast_prefill || (return_hidden && !use_projected_hidden));
+        const int batched = count - static_cast<int>(single_output_tail);
+        for (int start = 0; start < batched; start += batch_size) {
+            const int length = std::min(batch_size, batched - start);
+            const bool is_last_chunk = final_batch && (start + length == count);
+            capture_projected_hidden = is_last_chunk && use_projected_hidden && return_hidden;
+            llama_set_embeddings(ctx.get(), is_last_chunk && return_hidden && !use_projected_hidden);
+            llama_batch_ext_clear(batch.get());
+            for (int i = 0; i < length; ++i) {
+                const float * row = states + static_cast<size_t>(start + i) * width;
+                attach(llama_batch_ext_add_embd(batch.get(), 0, {row, 1, static_cast<size_t>(width)}));
+            }
+            evaluate(length - 1);
+        }
+        embeddings_enabled = return_hidden;
+        capture_projected_hidden = use_projected_hidden && return_hidden;
+        llama_set_embeddings(ctx.get(), return_hidden && !use_projected_hidden);
+        if (single_output_tail) {
+            step(states + static_cast<size_t>(count - 1) * width, width);
         }
     }
 
@@ -941,11 +1554,7 @@ private:
 };
 
 static float rms(const std::vector<float> & values) {
-    double squares = 0;
-    for (float value : values) {
-        squares += double(value) * value;
-    }
-    return static_cast<float>(std::sqrt(squares / values.size()));
+    return photon_simd::rms_f32(values.data(), static_cast<int>(values.size()));
 }
 
 static std::vector<float> at_scale(std::vector<float> values, float scale) {
@@ -968,20 +1577,25 @@ static std::vector<float> chunk_summary(const std::vector<std::vector<float>> & 
     return at_scale(std::move(mean), scale);
 }
 
-static std::string detokenize(const llama_vocab * vocab, const std::vector<llama_token> & tokens,
-                              bool special = false) {
-    if (tokens.empty()) {
+static std::string detokenize_slice(const llama_vocab * vocab, const llama_token * tokens,
+                                    size_t count, bool special = false) {
+    if (count == 0) {
         return {};
     }
-    const auto size = -llama_detokenize(vocab, tokens.data(), tokens.size(), nullptr, 0, true, special);
+    const auto size = -llama_detokenize(vocab, tokens, static_cast<int32_t>(count), nullptr, 0, true, special);
     if (size == 0) {
         return {};
     }
     require(size > 0, "could not size the decoded text");
     std::string output(size, '\0');
-    require(llama_detokenize(vocab, tokens.data(), tokens.size(), output.data(), size, true, special)
+    require(llama_detokenize(vocab, tokens, static_cast<int32_t>(count), output.data(), size, true, special)
                 == size, "could not detokenize generation");
     return output;
+}
+
+static std::string detokenize(const llama_vocab * vocab, const std::vector<llama_token> & tokens,
+                              bool special = false) {
+    return detokenize_slice(vocab, tokens.data(), tokens.size(), special);
 }
 
 // A compact side channel for information that pooling into a latent can erase.
@@ -2585,9 +3199,10 @@ public:
                               &diagnostic);
             logits = diagnostic.at("logits").get<std::vector<float>>();
         }
+        auto [correct_score, alternative_score] = retrofit_token_score_pair(logits, choices[0], choices[1]);
         return {{"input_tokens", tokens.size()}, {"choices", choices},
-                {"correct", retrofit_token_score(logits, choices[0])},
-                {"alternative", retrofit_token_score(logits, choices[1])},
+                {"correct", std::move(correct_score)},
+                {"alternative", std::move(alternative_score)},
                 {"correct_log_odds", double(logits[choices[0]]) - logits[choices[1]]}};
     }
 
@@ -2901,8 +3516,67 @@ public:
         return !cancelled;
     }
 
+    // O(T) incremental streaming detokenizer using a self-verifying rolling tail window
+    // (with 4-byte UTF-8 holdback) instead of O(T^2) full-prefix detokenization per token.
+    bool emit_tokens(const llama_vocab * vocab, const std::vector<llama_token> & tokens,
+                     bool special, bool final = false) {
+        if (cancelled) {
+            return false;
+        }
+        constexpr size_t suffix = 4;
+        constexpr size_t max_window = 32;
+        constexpr size_t keep_tail = 8;
+        const std::string window_text = detokenize_slice(
+            vocab, tokens.data() + window_start, tokens.size() - window_start, special);
+        require(window_text.size() >= window_committed_bytes &&
+                    window_text.compare(0, window_committed_bytes, window_committed_prefix) == 0,
+                "unstable decoded token prefix");
+        const size_t end = final
+            ? window_text.size()
+            : (window_text.size() > suffix ? window_text.size() - suffix : 0);
+        if (end > window_committed_bytes) {
+            const std::vector<uint8_t> bytes(window_text.begin() + window_committed_bytes,
+                                             window_text.begin() + end);
+            committed.append(window_text, window_committed_bytes, end - window_committed_bytes);
+            window_committed_prefix.assign(window_text, 0, end);
+            window_committed_bytes = end;
+            write_json({{"piece", bytes}});
+            std::string command;
+            require(bool(std::getline(std::cin, command)) && (command == "continue" || command == "stop"),
+                    "invalid stream acknowledgement");
+            cancelled = command == "stop";
+            if (cancelled) {
+                return false;
+            }
+        }
+        if (!final && tokens.size() - window_start >= max_window) {
+            for (size_t cand = tokens.size() - keep_tail; cand > window_start; --cand) {
+                const std::string tail_text = detokenize_slice(
+                    vocab, tokens.data() + cand, tokens.size() - cand, special);
+                if (tail_text.size() <= window_text.size()) {
+                    const size_t dropped = window_text.size() - tail_text.size();
+                    if (dropped <= window_committed_bytes &&
+                        window_text.compare(dropped, tail_text.size(), tail_text) == 0) {
+                        window_start = cand;
+                        window_committed_bytes -= dropped;
+                        window_committed_prefix.assign(tail_text, 0, window_committed_bytes);
+                        break;
+                    }
+                }
+            }
+        }
+        return !cancelled;
+    }
+
+    const std::string & committed_text() const {
+        return committed;
+    }
+
 private:
     std::string committed;
+    std::string window_committed_prefix;
+    size_t window_start = 0;
+    size_t window_committed_bytes = 0;
     bool cancelled = false;
 };
 
@@ -3114,7 +3788,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
         if (stream) {
             write_json({{"accepted", true}});
             observe = [&](const std::vector<llama_token> & tokens) {
-                return output.emit(detokenize(vocab, tokens, framed));
+                return output.emit_tokens(vocab, tokens, framed, false);
             };
         }
         try {
@@ -3125,11 +3799,14 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
                     : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
                                        SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill);
-            if (framed) {
-                result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
-            }
             if (stream) {
-                output.emit(result.at("text").get<std::string>(), true);
+                const auto final_tokens = result.at("tokens").get<std::vector<llama_token>>();
+                output.emit_tokens(vocab, final_tokens, framed, true);
+                if (framed) {
+                    result["text"] = output.committed_text();
+                }
+            } else if (framed) {
+                result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }
             write_json(result);
         } catch (const std::exception & error) {

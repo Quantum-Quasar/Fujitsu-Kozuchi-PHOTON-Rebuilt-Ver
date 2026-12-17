@@ -9,6 +9,23 @@ public:
         int width, chunk, prefix;
         Row start, chunk_down, chunk_up, converter_down, converter_up, pool_query;
         bool split_pooling;
+        Row chunk_up_t, converter_up_t;
+
+        void prepare_transposed() {
+            if (!chunk_up.empty() && width > 0) {
+                const int r = static_cast<int>(chunk_up.size() / static_cast<size_t>(width));
+                if (r > 0) {
+                    chunk_up_t = photon_simd::transpose_f32(chunk_up.data(), width, r);
+                }
+            }
+            if (!converter_up.empty() && prefix > 0 && width > 0) {
+                const int out_rows = prefix * width;
+                const int r = static_cast<int>(converter_up.size() / static_cast<size_t>(out_rows));
+                if (r > 0) {
+                    converter_up_t = photon_simd::transpose_f32(converter_up.data(), out_rows, r);
+                }
+            }
+        }
 
         Row compress(const Rows & children) const {
             require(children.size() == static_cast<size_t>(chunk), "incomplete retrofit chunk");
@@ -18,32 +35,52 @@ public:
                 require(child.size() == static_cast<size_t>(width), "invalid retrofit latent width");
                 input.insert(input.end(), child.begin(), child.end());
             }
-            Row result = project(chunk_up, project(chunk_down, input));
+            const Row hidden = project(chunk_down, input);
+            Row result(static_cast<size_t>(width), 0.0f);
+            if (!chunk_up_t.empty()) {
+                photon_simd::matvec_transposed_tiled_f32(
+                    chunk_up_t.data(), hidden.data(), result.data(),
+                    width, static_cast<int>(hidden.size()));
+            } else {
+                result = project(chunk_up, hidden);
+            }
             if (!pool_query.empty()) {
                 const auto heads = static_cast<int>(pool_query.size() / width);
                 const auto scale = 1.0f / std::sqrt(static_cast<float>(width));
-                Row weights(chunk, 0.0f), scores(chunk);
+                Row scores(chunk);
+                Row weights;
+                if (!split_pooling) {
+                    weights.assign(chunk, 0.0f);
+                }
+                const int slice_width = width / heads;
                 for (int head = 0; head < heads; ++head) {
+                    const float * q = pool_query.data() + static_cast<size_t>(head) * width;
+                    float maximum = -std::numeric_limits<float>::infinity();
                     for (int child = 0; child < chunk; ++child) {
-                        scores[child] = scale * std::inner_product(
-                            children[child].begin(), children[child].end(),
-                            pool_query.begin() + head * width, 0.0f);
+                        const float s = scale * photon_simd::dot_f32(children[child].data(), q, width);
+                        scores[child] = s;
+                        if (s > maximum) {
+                            maximum = s;
+                        }
                     }
-                    const float maximum = *std::max_element(scores.begin(), scores.end());
-                    float normalizer = 0;
+                    float normalizer = 0.0f;
                     for (auto & score : scores) {
                         score = std::exp(score - maximum);
                         normalizer += score;
                     }
-                    for (int child = 0; child < chunk; ++child) {
-                        if (split_pooling) {
-                            const int slice_width = width / heads;
-                            const float weight = scores[child] / normalizer;
-                            for (int column = head * slice_width; column < (head + 1) * slice_width; ++column) {
-                                result[column] += weight * children[child][column];
-                            }
-                        } else {
-                            weights[child] += scores[child] / (normalizer * heads);
+                    const float inv_norm = 1.0f / normalizer;
+                    if (split_pooling) {
+                        const int col_offset = head * slice_width;
+                        for (int child = 0; child < chunk; ++child) {
+                            const float weight = scores[child] * inv_norm;
+                            photon_simd::axpy_f32(result.data() + col_offset,
+                                                  children[child].data() + col_offset,
+                                                  weight, slice_width);
+                        }
+                    } else {
+                        const float inv_norm_heads = inv_norm / static_cast<float>(heads);
+                        for (int child = 0; child < chunk; ++child) {
+                            weights[child] += scores[child] * inv_norm_heads;
                         }
                     }
                 }
@@ -51,18 +88,14 @@ public:
                     return result;
                 }
                 for (int child = 0; child < chunk; ++child) {
-                    for (int column = 0; column < width; ++column) {
-                        result[column] += weights[child] * children[child][column];
-                    }
+                    photon_simd::axpy_f32(result.data(), children[child].data(), weights[child], width);
                 }
                 return result;
             }
-            for (int column = 0; column < width; ++column) {
-                float sum = 0;
-                for (int row = 0; row < chunk; ++row) {
-                    sum += children[row][column];
-                }
-                result[column] += sum / chunk;
+            // Row-major contiguous mean pool with precomputed reciprocal.
+            const float inv_chunk = 1.0f / static_cast<float>(chunk);
+            for (int row = 0; row < chunk; ++row) {
+                photon_simd::axpy_f32(result.data(), children[row].data(), inv_chunk, width);
             }
             return result;
         }
@@ -73,22 +106,30 @@ public:
             if (converter_down.empty()) {
                 return result;
             }
-            const Row delta = project(converter_up, project(converter_down, parent));
+            const Row hidden = project(converter_down, parent);
+            Row delta;
+            if (!converter_up_t.empty()) {
+                delta.resize(static_cast<size_t>(prefix) * width);
+                photon_simd::matvec_transposed_tiled_f32(
+                    converter_up_t.data(), hidden.data(), delta.data(),
+                    prefix * width, static_cast<int>(hidden.size()));
+            } else {
+                delta = project(converter_up, hidden);
+            }
             for (int slot = 0; slot < prefix; ++slot) {
-                for (int column = 0; column < width; ++column) {
-                    result[slot][column] += delta[slot * width + column];
-                }
+                photon_simd::axpy_f32(result[slot].data(),
+                                      delta.data() + static_cast<size_t>(slot) * width,
+                                      1.0f, width);
             }
             return result;
         }
 
     private:
         static Row project(const Row & matrix, const Row & input) {
-            Row output(matrix.size() / input.size());
-            for (size_t row = 0; row < output.size(); ++row) {
-                output[row] = std::inner_product(input.begin(), input.end(),
-                                                  matrix.begin() + row * input.size(), 0.0f);
-            }
+            const int cols = static_cast<int>(input.size());
+            const int rows = static_cast<int>(matrix.size() / input.size());
+            Row output(static_cast<size_t>(rows));
+            photon_simd::matvec_4row_f32(matrix.data(), input.data(), output.data(), rows, cols);
             return output;
         }
     };
@@ -158,7 +199,7 @@ public:
             require(chunk >= 2 && chunk <= 512 && prefix >= 1 && prefix <= 32,
                     "unsupported retrofit chunk or prefix length");
             const auto name = "levels." + std::to_string(i) + ".";
-            levels.push_back({
+            Level lvl{
                 width, chunk, prefix, read(name + "start", width),
                 read(name + "chunk_down.weight", chunk * width, rank),
                 read(name + "chunk_up.weight", rank, width),
@@ -166,7 +207,10 @@ public:
                 learned_converter ? read(name + "converter_up.weight", rank, prefix * width) : Row{},
                 pool_heads && i == 0 ? read(name + "pool_query", width, pool_heads) : Row{},
                 split_pooling && i == 0,
-            });
+                {}, {}
+            };
+            lvl.prepare_transposed();
+            levels.push_back(std::move(lvl));
         }
     }
 
@@ -187,6 +231,32 @@ static json retrofit_token_score(const std::vector<float> & scores, llama_token 
     }
     return {{"argmax", best - scores.begin()}, {"rank", rank},
             {"log_probability", static_cast<double>(scores[target]) - *best - std::log(normalizer)}};
+}
+
+static std::pair<json, json> retrofit_token_score_pair(const std::vector<float> & scores,
+                                                       llama_token target0, llama_token target1) {
+    require(target0 >= 0 && static_cast<size_t>(target0) < scores.size() &&
+                target1 >= 0 && static_cast<size_t>(target1) < scores.size(),
+            "invalid study target token");
+    const auto best = std::max_element(scores.begin(), scores.end());
+    const float s0 = scores[target0];
+    const float s1 = scores[target1];
+    require(std::isfinite(*best) && std::isfinite(s0) && std::isfinite(s1), "non-finite study score");
+    const double peak = static_cast<double>(*best);
+    double normalizer = 0.0;
+    int rank0 = 1;
+    int rank1 = 1;
+    for (const float score : scores) {
+        normalizer += std::exp(static_cast<double>(score) - peak);
+        rank0 += (score > s0);
+        rank1 += (score > s1);
+    }
+    const double log_z = peak + std::log(normalizer);
+    const auto argmax = best - scores.begin();
+    return {
+        {{"argmax", argmax}, {"rank", rank0}, {"log_probability", static_cast<double>(s0) - log_z}},
+        {{"argmax", argmax}, {"rank", rank1}, {"log_probability", static_cast<double>(s1) - log_z}},
+    };
 }
 
 static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & weights, llama_model * model,

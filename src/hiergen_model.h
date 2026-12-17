@@ -1,5 +1,319 @@
 #pragma once
 
+template <typename T>
+struct MatrixView {
+    T * ptr = nullptr;
+    int rows = 0;
+    int cols = 0;
+
+    T * row(int r) { return ptr + static_cast<size_t>(r) * cols; }
+    const T * row(int r) const { return ptr + static_cast<size_t>(r) * cols; }
+    size_t size() const { return static_cast<size_t>(rows) * cols; }
+    bool empty() const { return rows == 0 || cols == 0; }
+};
+
+// Reusable flat scratchpad arena eliminating per-chunk, per-rollover, and
+// per-MTP-step heap allocations in LearnedHierarchy::summarize/condition/predict_mtp.
+struct HierarchyScratch {
+    std::vector<float> pooled;       // groups * width
+    std::vector<float> flat_rows;    // chunk * width
+    std::vector<float> row_buf;      // width (zero-MLP streaming)
+    std::vector<float> logits;       // chunk
+    std::vector<float> mean;         // width
+    std::vector<float> hidden;       // max(rank, mtp_rank)
+    std::vector<float> delta;        // width
+    std::vector<float> parent_norm;  // width
+    std::vector<float> expanded;     // prefix * width
+    std::vector<float> prefix_flat;  // prefix * width
+    std::vector<float> mtp_input;    // 2 * width
+    std::vector<float> mtp_latent;   // mtp_rank
+    std::vector<float> mtp_states;   // mtp_steps * width
+    std::vector<float> token_emb;    // width
+
+    void reserve(int width, int chunk, int groups, int rank, int prefix, int mtp_steps, int mtp_rank) {
+        pooled.resize(static_cast<size_t>(groups) * width);
+        flat_rows.resize(static_cast<size_t>(chunk) * width);
+        row_buf.resize(static_cast<size_t>(width));
+        logits.resize(static_cast<size_t>(chunk));
+        mean.resize(static_cast<size_t>(width));
+        hidden.resize(static_cast<size_t>(std::max(1, std::max(rank, mtp_rank))));
+        delta.resize(static_cast<size_t>(width));
+        parent_norm.resize(static_cast<size_t>(width));
+        expanded.resize(static_cast<size_t>(prefix) * width);
+        prefix_flat.resize(static_cast<size_t>(prefix) * width);
+        mtp_input.resize(static_cast<size_t>(2) * width);
+        mtp_latent.resize(static_cast<size_t>(std::max(1, mtp_rank)));
+        mtp_states.resize(static_cast<size_t>(std::max(1, mtp_steps)) * width);
+        token_emb.resize(static_cast<size_t>(width));
+    }
+};
+
+// Exact Rank-r Orthogonal-Cone Branch-and-Bound Argmax Index.
+// For a collapsed matrix M = W_out * U_j in R^{V x r} and optional bias b in R^V,
+// partitions rows into B spherical clusters with unit centroids c_b and exact bounds
+// (alpha_min, alpha_max, R_b, bias_max). At query time, evaluates clusters in
+// descending upper-bound order:
+//   U_b(z) = max(alpha_max * beta_b, alpha_min * beta_b) + R_b * ||z_perp,b||_2 + bias_max
+// stopping immediately when U_b(z) <= tau (100% mathematically exact argmax).
+class ConeBnBArgmaxIndex {
+public:
+    struct QueryStats {
+        int rows_evaluated = 0;
+        int clusters_evaluated = 0;
+        int total_rows = 0;
+        int total_clusters = 0;
+    };
+
+    bool empty() const { return total_rows_ == 0 || rank_ == 0; }
+    int num_rows() const { return total_rows_; }
+    int rank() const { return rank_; }
+    int num_clusters() const { return num_clusters_; }
+
+    void build(const float * M, int V, int r, const float * bias = nullptr, int requested_clusters = 0) {
+        total_rows_ = V;
+        rank_ = r;
+        has_bias_ = (bias != nullptr);
+        if (V <= 0 || r <= 0) {
+            num_clusters_ = 0;
+            return;
+        }
+        int B = requested_clusters > 0
+            ? std::min(V, requested_clusters)
+            : std::min(V, std::max(64, std::min(1024, static_cast<int>(std::round(std::sqrt(static_cast<double>(V)) * 2.0)))));
+        if (B < 1) B = 1;
+
+        // Normalize rows for spherical k-means direction clustering.
+        std::vector<float> unit_rows(static_cast<size_t>(V) * r, 0.0f);
+        std::vector<float> row_norms(static_cast<size_t>(V), 0.0f);
+        for (int i = 0; i < V; ++i) {
+            const float * src = M + static_cast<size_t>(i) * r;
+            float * dst = unit_rows.data() + static_cast<size_t>(i) * r;
+            const float n2 = photon_simd::sum_sq_f32(src, r);
+            const float n = std::sqrt(n2);
+            row_norms[i] = n;
+            if (n > 1.0e-12f) {
+                const float inv_n = 1.0f / n;
+                for (int k = 0; k < r; ++k) dst[k] = src[k] * inv_n;
+            } else {
+                dst[0] = 1.0f;
+            }
+        }
+
+        // Deterministic strided seeding across V.
+        std::vector<float> tmp_centroids(static_cast<size_t>(B) * r, 0.0f);
+        for (int b = 0; b < B; ++b) {
+            const int seed_idx = static_cast<int>((static_cast<int64_t>(b) * V) / B);
+            std::memcpy(tmp_centroids.data() + static_cast<size_t>(b) * r,
+                        unit_rows.data() + static_cast<size_t>(seed_idx) * r,
+                        static_cast<size_t>(r) * sizeof(float));
+        }
+
+        std::vector<int> assign(static_cast<size_t>(V), 0);
+        std::vector<float> accum(static_cast<size_t>(B) * r, 0.0f);
+        std::vector<int> counts(static_cast<size_t>(B), 0);
+        std::vector<float> sims(static_cast<size_t>(B), 0.0f);
+
+        constexpr int kLloydIters = 10;
+        for (int iter = 0; iter < kLloydIters; ++iter) {
+            std::fill(accum.begin(), accum.end(), 0.0f);
+            std::fill(counts.begin(), counts.end(), 0);
+            for (int i = 0; i < V; ++i) {
+                const float * u = unit_rows.data() + static_cast<size_t>(i) * r;
+                photon_simd::matvec_4row_f32(tmp_centroids.data(), u, sims.data(), B, r);
+                int best_b = 0;
+                float best_sim = sims[0];
+                for (int b = 1; b < B; ++b) {
+                    if (sims[b] > best_sim) {
+                        best_sim = sims[b];
+                        best_b = b;
+                    }
+                }
+                assign[i] = best_b;
+                ++counts[best_b];
+                // Weight centroid accumulation by row norm so large-norm directions get tighter cones.
+                const float w = std::max(row_norms[i], 1.0e-6f);
+                photon_simd::axpy_f32(accum.data() + static_cast<size_t>(best_b) * r, u, w, r);
+            }
+            for (int b = 0; b < B; ++b) {
+                if (counts[b] > 0) {
+                    float * c = tmp_centroids.data() + static_cast<size_t>(b) * r;
+                    const float * a = accum.data() + static_cast<size_t>(b) * r;
+                    const float n = std::sqrt(photon_simd::sum_sq_f32(a, r));
+                    if (n > 1.0e-12f) {
+                        const float inv_n = 1.0f / n;
+                        for (int k = 0; k < r; ++k) c[k] = a[k] * inv_n;
+                    }
+                }
+            }
+        }
+
+        // Compact non-empty clusters and pack rows contiguously in memory.
+        std::vector<int> cluster_map(static_cast<size_t>(B), -1);
+        int active = 0;
+        for (int b = 0; b < B; ++b) {
+            if (counts[b] > 0) {
+                cluster_map[b] = active++;
+            }
+        }
+        num_clusters_ = active;
+        centroids_.assign(static_cast<size_t>(active) * r, 0.0f);
+        offsets_.assign(static_cast<size_t>(active) + 1, 0);
+        alpha_min_.assign(static_cast<size_t>(active), std::numeric_limits<float>::infinity());
+        alpha_max_.assign(static_cast<size_t>(active), -std::numeric_limits<float>::infinity());
+        radius_.assign(static_cast<size_t>(active), 0.0f);
+        bias_max_.assign(static_cast<size_t>(active), 0.0f);
+
+        for (int b = 0; b < B; ++b) {
+            const int cb = cluster_map[b];
+            if (cb < 0) continue;
+            std::memcpy(centroids_.data() + static_cast<size_t>(cb) * r,
+                        tmp_centroids.data() + static_cast<size_t>(b) * r,
+                        static_cast<size_t>(r) * sizeof(float));
+            offsets_[cb + 1] = counts[b];
+        }
+        for (int cb = 0; cb < active; ++cb) {
+            offsets_[cb + 1] += offsets_[cb];
+        }
+
+        packed_M_.resize(static_cast<size_t>(V) * r);
+        packed_ids_.resize(static_cast<size_t>(V));
+        if (has_bias_) {
+            packed_bias_.resize(static_cast<size_t>(V));
+            std::fill(bias_max_.begin(), bias_max_.end(), -std::numeric_limits<float>::infinity());
+        } else {
+            packed_bias_.clear();
+        }
+
+        std::vector<int> cursor(offsets_.begin(), offsets_.begin() + active);
+        std::vector<float> residual(static_cast<size_t>(r));
+        for (int i = 0; i < V; ++i) {
+            const int cb = cluster_map[assign[i]];
+            const int pos = cursor[cb]++;
+            const float * row = M + static_cast<size_t>(i) * r;
+            const float * c = centroids_.data() + static_cast<size_t>(cb) * r;
+            std::memcpy(packed_M_.data() + static_cast<size_t>(pos) * r, row, static_cast<size_t>(r) * sizeof(float));
+            packed_ids_[pos] = static_cast<llama_token>(i);
+            const float alpha = photon_simd::dot_f32(row, c, r);
+            if (alpha < alpha_min_[cb]) alpha_min_[cb] = alpha;
+            if (alpha > alpha_max_[cb]) alpha_max_[cb] = alpha;
+            double r2 = 0.0;
+            for (int k = 0; k < r; ++k) {
+                const double diff = static_cast<double>(row[k]) - static_cast<double>(alpha) * static_cast<double>(c[k]);
+                r2 += diff * diff;
+            }
+            const float rad = static_cast<float>(std::sqrt(r2));
+            if (rad > radius_[cb]) radius_[cb] = rad;
+            if (has_bias_) {
+                packed_bias_[pos] = bias[i];
+                if (bias[i] > bias_max_[cb]) bias_max_[cb] = bias[i];
+            }
+        }
+    }
+
+    llama_token argmax(const float * z, QueryStats * stats = nullptr) const {
+        require(!empty(), "ConeBnBArgmaxIndex is empty");
+        const int B = num_clusters_;
+        const int r = rank_;
+
+        thread_local std::vector<float> betas;
+        thread_local std::vector<float> ubs;
+        thread_local std::vector<int> order;
+        thread_local std::vector<float> scores;
+        betas.resize(static_cast<size_t>(B));
+        ubs.resize(static_cast<size_t>(B));
+        order.resize(static_cast<size_t>(B));
+
+        const double z_norm_sq = static_cast<double>(photon_simd::sum_sq_f32(z, r));
+        const double z_norm = std::sqrt(z_norm_sq);
+        photon_simd::matvec_4row_f32(centroids_.data(), z, betas.data(), B, r);
+
+        for (int b = 0; b < B; ++b) {
+            const double beta = static_cast<double>(betas[b]);
+            const double perp_sq = std::max(0.0, z_norm_sq - beta * beta);
+            const double z_perp = std::sqrt(perp_sq);
+            const double parallel = std::max(static_cast<double>(alpha_max_[b]) * beta,
+                                             static_cast<double>(alpha_min_[b]) * beta);
+            const double cone_ub = parallel + static_cast<double>(radius_[b]) * z_perp +
+                                   static_cast<double>(bias_max_[b]);
+            // Conservative floating-point safety margin guarantees 0.000% false pruning.
+            const double eps_guard = 1.0e-5 * (std::abs(cone_ub) + z_norm * (static_cast<double>(radius_[b]) +
+                std::max(std::abs(static_cast<double>(alpha_max_[b])), std::abs(static_cast<double>(alpha_min_[b])))) + 1.0);
+            ubs[b] = static_cast<float>(cone_ub + eps_guard);
+            order[b] = b;
+        }
+
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return ubs[a] > ubs[b];
+        });
+
+        float tau = -std::numeric_limits<float>::infinity();
+        llama_token best_id = 0;
+        int rows_eval = 0;
+        int clusters_eval = 0;
+
+        for (int idx = 0; idx < B; ++idx) {
+            const int b = order[idx];
+            if (ubs[b] <= tau) {
+                break;
+            }
+            ++clusters_eval;
+            const int begin = offsets_[b];
+            const int end = offsets_[b + 1];
+            const int cnt = end - begin;
+            rows_eval += cnt;
+            if (static_cast<int>(scores.size()) < cnt) {
+                scores.resize(static_cast<size_t>(cnt));
+            }
+            photon_simd::matvec_4row_f32(
+                packed_M_.data() + static_cast<size_t>(begin) * r,
+                z, scores.data(), cnt, r);
+            if (has_bias_) {
+                const float * bptr = packed_bias_.data() + begin;
+                for (int i = 0; i < cnt; ++i) {
+                    const float s = scores[i] + bptr[i];
+                    const llama_token id = packed_ids_[begin + i];
+                    if (s > tau || (s == tau && id < best_id)) {
+                        tau = s;
+                        best_id = id;
+                    }
+                }
+            } else {
+                for (int i = 0; i < cnt; ++i) {
+                    const float s = scores[i];
+                    const llama_token id = packed_ids_[begin + i];
+                    if (s > tau || (s == tau && id < best_id)) {
+                        tau = s;
+                        best_id = id;
+                    }
+                }
+            }
+        }
+
+        if (stats) {
+            stats->rows_evaluated = rows_eval;
+            stats->clusters_evaluated = clusters_eval;
+            stats->total_rows = total_rows_;
+            stats->total_clusters = B;
+        }
+        return best_id;
+    }
+
+private:
+    int total_rows_ = 0;
+    int rank_ = 0;
+    int num_clusters_ = 0;
+    bool has_bias_ = false;
+    std::vector<float> centroids_;
+    std::vector<int> offsets_;
+    std::vector<float> alpha_min_;
+    std::vector<float> alpha_max_;
+    std::vector<float> radius_;
+    std::vector<float> bias_max_;
+    std::vector<float> packed_M_;
+    std::vector<llama_token> packed_ids_;
+    std::vector<float> packed_bias_;
+};
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -55,7 +369,8 @@ public:
                     prefix >= 2 && prefix <= 32 && rank >= 1 && rank <= 256 &&
                     chunk == description.at("chunk_size") && prefix == description.at("prefix_tokens"),
                 "learned PHOTON metadata does not match the manifest");
-        const auto read = [&](const char * name, int columns, int rows = 1) {
+        // Single-pass tensor reader that checks finiteness and non-zero presence together.
+        const auto read = [&](const char * name, int columns, int rows = 1, bool * out_nz = nullptr) {
             const auto index = gguf_find_tensor(header.get(), name);
             require(index >= 0 && gguf_get_tensor_type(header.get(), index) == GGML_TYPE_F32,
                     "missing learned PHOTON tensor");
@@ -64,18 +379,30 @@ public:
                     "invalid learned PHOTON tensor shape");
             std::vector<float> values(static_cast<size_t>(columns) * rows);
             file.seekg(gguf_get_data_offset(header.get()) + gguf_get_tensor_offset(header.get(), index));
-            require(bool(file.read(reinterpret_cast<char *>(values.data()), values.size() * sizeof(float))) &&
-                        std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); }),
+            require(bool(file.read(reinterpret_cast<char *>(values.data()), values.size() * sizeof(float))),
                     "invalid learned PHOTON tensor data");
+            bool nz = false;
+            for (float value : values) {
+                require(std::isfinite(value), "invalid learned PHOTON tensor data");
+                if (value != 0.0f) {
+                    nz = true;
+                }
+            }
+            if (out_nz) {
+                *out_nz = nz;
+            }
             return values;
         };
+        bool chunk_down_nz = false, chunk_up_nz = false;
+        bool converter_down_nz = false, converter_up_nz = false;
+        bool converter_gate_nz = false, converter_bias_nz = false;
         chunk_weights = read("photon.chunk_weights", chunk);
-        chunk_down = read("photon.chunk_down", groups * width, rank);
-        chunk_up = read("photon.chunk_up", rank, width);
-        converter_down = read("photon.converter_down", width, rank);
-        converter_up = read("photon.converter_up", rank, prefix * width);
-        converter_gate = read("photon.converter_gate", width, prefix);
-        converter_bias = read("photon.converter_bias", width, prefix);
+        chunk_down = read("photon.chunk_down", groups * width, rank, &chunk_down_nz);
+        chunk_up = read("photon.chunk_up", rank, width, &chunk_up_nz);
+        converter_down = read("photon.converter_down", width, rank, &converter_down_nz);
+        converter_up = read("photon.converter_up", rank, prefix * width, &converter_up_nz);
+        converter_gate = read("photon.converter_gate", width, prefix, &converter_gate_nz);
+        converter_bias = read("photon.converter_bias", width, prefix, &converter_bias_nz);
         nonlinear_mlp = optional_uint_value("photon.nonlinear_mlp", 0) != 0;
         salience_heads = static_cast<int>(optional_uint_value("photon.salience_heads", 1));
         require(salience_heads >= 1 && salience_heads <= 8 && width % salience_heads == 0,
@@ -101,85 +428,230 @@ public:
                     std::all_of(chunk_weights.begin(), chunk_weights.end(), [](float value) { return value >= 0; }),
                 "invalid learned PHOTON chunk normalization");
         log_chunk_weights.resize(chunk_weights.size());
+        clamped_chunk_weights.resize(chunk_weights.size());
         for (size_t i = 0; i < chunk_weights.size(); ++i) {
-            log_chunk_weights[i] = std::log(std::max(chunk_weights[i], 1.0e-20f));
+            const float w = std::max(chunk_weights[i], 1.0e-20f);
+            clamped_chunk_weights[i] = w;
+            log_chunk_weights[i] = std::log(w);
         }
         salience_scale = scale * std::sqrt(static_cast<float>(width));
-        const auto any_nz = [](const std::vector<float> & v) {
-            return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
-        };
-        learned_converter = any_nz(chunk_down) || any_nz(chunk_up) ||
-                            any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
+
+        learned_converter = chunk_down_nz || chunk_up_nz ||
+                            converter_down_nz || converter_up_nz || converter_bias_nz;
+        has_chunk_mlp = chunk_down_nz && chunk_up_nz;
+        has_converter_mlp = converter_down_nz && converter_up_nz;
+        any_prefix = has_converter_mlp || converter_gate_nz || converter_bias_nz;
+
+        // Load-time algebraic scale folding (exact even with SiLU):
+        // 1) Fold 1/group_size into chunk_down (eliminates per-element division in summarize).
+        const float inv_group_size = 1.0f / static_cast<float>(chunk / groups);
+        if (has_chunk_mlp) {
+            for (float & v : chunk_down) {
+                v *= inv_group_size;
+            }
+            chunk_up_t = photon_simd::transpose_f32(chunk_up.data(), width, rank);
+        }
+        // 2) Fold 1/salience_scale into salience.
+        if (!salience.empty()) {
+            const float inv_sal_scale = 1.0f / salience_scale;
+            for (float & v : salience) {
+                v *= inv_sal_scale;
+            }
+        }
+        // 3) Fold scale into converter_gate, converter_bias, and converter_up (post-SiLU, exact).
+        for (float & v : converter_gate) {
+            v *= scale;
+        }
+        for (float & v : converter_bias) {
+            v *= scale;
+        }
+        if (has_converter_mlp) {
+            for (float & v : converter_up) {
+                v *= scale;
+            }
+            converter_up_t = photon_simd::transpose_f32(converter_up.data(), prefix * width, rank);
+        }
+        // 4) Pre-transpose each MTP step's U_s [width, mtp_rank] -> U_s^T [mtp_rank, width] for L1d-tiled AXPY.
+        if (mtp_steps > 0) {
+            mtp_up_t.resize(static_cast<size_t>(mtp_steps) * mtp_rank * width);
+            for (int s = 0; s < mtp_steps; ++s) {
+                const float * src = mtp_up.data() + static_cast<size_t>(s) * width * mtp_rank;
+                auto transposed = photon_simd::transpose_f32(src, width, mtp_rank);
+                std::memcpy(mtp_up_t.data() + static_cast<size_t>(s) * mtp_rank * width,
+                            transposed.data(), transposed.size() * sizeof(float));
+            }
+        }
     }
 
-    std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
+    void init_scratch(HierarchyScratch & scratch) const {
+        scratch.reserve(width, chunk, groups, rank, prefix, mtp_steps, mtp_rank);
+    }
+
+    void summarize_into(Weights & weights, const llama_token * tokens, int count,
+                        HierarchyScratch & scratch, float * dst) const {
         require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
         const int pad = chunk - count;
         const int group_size = chunk / groups;
-        std::vector<float> pooled(static_cast<size_t>(groups) * width, 0.0f);
-        std::vector<float> flat_rows(static_cast<size_t>(count) * width);
-        for (int i = 0; i < count; ++i) {
-            float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-            weights.normalized_embedding_into(tokens[i], row);
-            float * group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
-            for (int j = 0; j < width; ++j) {
-                group[j] += row[j] / group_size;
+        std::fill_n(dst, width, 0.0f);
+
+        // Zero-MLP + no-salience fast path: stream each token into a single width buffer,
+        // skip flat_rows, pooled, exp(log(w)), and both matmuls.
+        if (!has_chunk_mlp && salience.empty()) {
+            if (static_cast<int>(scratch.row_buf.size()) < width) {
+                scratch.row_buf.resize(static_cast<size_t>(width));
             }
-        }
-        const bool has_salience = !salience.empty();
-        const int heads = has_salience ? salience_heads : 1;
-        const int slice = width / heads;
-        std::vector<float> logits(count), mean(width, 0.0f);
-        for (int h = 0; h < heads; ++h) {
-            const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
-            float maximum = -std::numeric_limits<float>::infinity();
-            for (int i = 0; i < count; ++i) {
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-                const float dot = sal ? std::inner_product(sal, sal + width, row, 0.0f) : 0.0f;
-                logits[i] = log_chunk_weights[pad + i] + dot / salience_scale;
-                maximum = std::max(maximum, logits[i]);
-            }
+            float * row = scratch.row_buf.data();
             float sum = 0.0f;
             for (int i = 0; i < count; ++i) {
-                const float weight = std::exp(logits[i] - maximum);
-                sum += weight;
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-                for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                    mean[j] += row[j] * weight;
+                weights.normalized_embedding_into(tokens[i], row);
+                const float w = clamped_chunk_weights[pad + i];
+                sum += w;
+                photon_simd::axpy_f32(dst, row, w, width);
+            }
+            const float inv_sum = 1.0f / sum;
+            photon_simd::scale_f32(dst, inv_sum, width);
+            normalize_inplace(dst, width, scale);
+            return;
+        }
+
+        if (static_cast<int>(scratch.flat_rows.size()) < count * width) {
+            scratch.flat_rows.resize(static_cast<size_t>(count) * width);
+        }
+        if (has_chunk_mlp) {
+            scratch.pooled.assign(static_cast<size_t>(groups) * width, 0.0f);
+        }
+        for (int i = 0; i < count; ++i) {
+            float * row = scratch.flat_rows.data() + static_cast<size_t>(i) * width;
+            weights.normalized_embedding_into(tokens[i], row);
+            if (has_chunk_mlp) {
+                // 1/group_size is already folded into chunk_down at load time.
+                float * group = scratch.pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
+                photon_simd::axpy_f32(group, row, 1.0f, width);
+            }
+        }
+
+        if (salience.empty()) {
+            float sum = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                const float w = clamped_chunk_weights[pad + i];
+                sum += w;
+                const float * row = scratch.flat_rows.data() + static_cast<size_t>(i) * width;
+                photon_simd::axpy_f32(dst, row, w, width);
+            }
+            photon_simd::scale_f32(dst, 1.0f / sum, width);
+        } else {
+            if (static_cast<int>(scratch.logits.size()) < count) {
+                scratch.logits.resize(static_cast<size_t>(count));
+            }
+            const int heads = salience_heads;
+            const int slice = width / heads;
+            for (int h = 0; h < heads; ++h) {
+                const float * sal = salience.data() + static_cast<size_t>(h) * width;
+                float maximum = -std::numeric_limits<float>::infinity();
+                for (int i = 0; i < count; ++i) {
+                    const float * row = scratch.flat_rows.data() + static_cast<size_t>(i) * width;
+                    // 1/salience_scale is already folded into salience at load time.
+                    const float dot = photon_simd::dot_f32(sal, row, width);
+                    const float logit = log_chunk_weights[pad + i] + dot;
+                    scratch.logits[i] = logit;
+                    if (logit > maximum) {
+                        maximum = logit;
+                    }
+                }
+                float sum = 0.0f;
+                const int col_offset = h * slice;
+                for (int i = 0; i < count; ++i) {
+                    const float weight = std::exp(scratch.logits[i] - maximum);
+                    sum += weight;
+                    const float * row = scratch.flat_rows.data() + static_cast<size_t>(i) * width;
+                    photon_simd::axpy_f32(dst + col_offset, row + col_offset, weight, slice);
+                }
+                photon_simd::scale_f32(dst + col_offset, 1.0f / sum, slice);
+            }
+        }
+
+        if (has_chunk_mlp) {
+            if (static_cast<int>(scratch.hidden.size()) < rank) {
+                scratch.hidden.resize(static_cast<size_t>(rank));
+            }
+            if (static_cast<int>(scratch.delta.size()) < width) {
+                scratch.delta.resize(static_cast<size_t>(width));
+            }
+            photon_simd::matvec_4row_f32(chunk_down.data(), scratch.pooled.data(),
+                                         scratch.hidden.data(), rank, groups * width);
+            if (nonlinear_mlp) {
+                for (int i = 0; i < rank; ++i) {
+                    scratch.hidden[i] = silu(scratch.hidden[i]);
                 }
             }
-            for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                mean[j] /= sum;
-            }
+            photon_simd::matvec_transposed_tiled_f32(chunk_up_t.data(), scratch.hidden.data(),
+                                                     scratch.delta.data(), width, rank);
+            photon_simd::axpy_f32(dst, scratch.delta.data(), 1.0f, width);
         }
-        auto hidden = multiply(chunk_down, pooled);
+        normalize_inplace(dst, width, scale);
+    }
+
+    std::vector<float> summarize(Weights & weights, const llama_token * tokens, int count) const {
+        HierarchyScratch local_scratch;
+        std::vector<float> out(static_cast<size_t>(width));
+        summarize_into(weights, tokens, count, local_scratch, out.data());
+        return out;
+    }
+
+    MatrixView<const float> condition_into(const float * parent, HierarchyScratch & scratch) const {
+        if (static_cast<int>(scratch.parent_norm.size()) < width) {
+            scratch.parent_norm.resize(static_cast<size_t>(width));
+        }
+        if (static_cast<int>(scratch.prefix_flat.size()) < prefix * width) {
+            scratch.prefix_flat.resize(static_cast<size_t>(prefix) * width);
+        }
+        std::memcpy(scratch.parent_norm.data(), parent, static_cast<size_t>(width) * sizeof(float));
+        normalize_inplace(scratch.parent_norm.data(), width, 1.0f);
+
+        const float * p = scratch.parent_norm.data();
+        float * out = scratch.prefix_flat.data();
+
+        // scale is already folded into converter_gate, converter_bias, and converter_up.
+        if (!has_converter_mlp) {
+            for (int i = 0; i < prefix; ++i) {
+                const size_t off = static_cast<size_t>(i) * width;
+                photon_simd::fma_gate_bias_f32(out + off, p,
+                                               converter_gate.data() + off,
+                                               converter_bias.data() + off, width);
+            }
+            return {out, prefix, width};
+        }
+
+        if (static_cast<int>(scratch.hidden.size()) < rank) {
+            scratch.hidden.resize(static_cast<size_t>(rank));
+        }
+        if (static_cast<int>(scratch.expanded.size()) < prefix * width) {
+            scratch.expanded.resize(static_cast<size_t>(prefix) * width);
+        }
+        photon_simd::matvec_4row_f32(converter_down.data(), p, scratch.hidden.data(), rank, width);
         if (nonlinear_mlp) {
-            for (float & v : hidden) {
-                v = silu(v);
+            for (int i = 0; i < rank; ++i) {
+                scratch.hidden[i] = silu(scratch.hidden[i]);
             }
         }
-        const auto delta = multiply(chunk_up, hidden);
-        for (int i = 0; i < width; ++i) {
-            mean[i] += delta[i];
+        photon_simd::matvec_transposed_tiled_f32(converter_up_t.data(), scratch.hidden.data(),
+                                                 scratch.expanded.data(), prefix * width, rank);
+        for (int i = 0; i < prefix; ++i) {
+            const size_t off = static_cast<size_t>(i) * width;
+            photon_simd::fma_gate_exp_bias_f32(out + off, p,
+                                               converter_gate.data() + off,
+                                               scratch.expanded.data() + off,
+                                               converter_bias.data() + off, width);
         }
-        return normalize(std::move(mean), scale);
+        return {out, prefix, width};
     }
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
-        parent = normalize(std::move(parent), 1.0f);
-        auto hidden = multiply(converter_down, parent);
-        if (nonlinear_mlp) {
-            for (float & v : hidden) {
-                v = silu(v);
-            }
-        }
-        const auto expanded = multiply(converter_up, hidden);
+        HierarchyScratch local_scratch;
+        const auto view = condition_into(parent.data(), local_scratch);
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
-            for (int j = 0; j < width; ++j) {
-                const int k = i * width + j;
-                rows[i][j] = scale * (parent[j] * converter_gate[k] + expanded[k] + converter_bias[k]);
-            }
+            std::memcpy(rows[i].data(), view.row(i), static_cast<size_t>(width) * sizeof(float));
         }
         return rows;
     }
@@ -188,8 +660,55 @@ public:
         return learned_converter;
     }
 
+    bool has_any_prefix() const {
+        return any_prefix;
+    }
+
     bool has_mtp() const {
         return mtp_steps > 0;
+    }
+
+    int get_width() const { return width; }
+    const std::vector<float> & get_mtp_up() const { return mtp_up; }
+
+    // Computes scaled MTP latent z = hidden_rms * silu(mtp_down * [h/rms_h, e/rms_e]) in R^{mtp_rank}.
+    float predict_mtp_latent_into(const float * hidden, const float * token_emb,
+                                  HierarchyScratch & scratch) const {
+        if (static_cast<int>(scratch.mtp_input.size()) < 2 * width) {
+            scratch.mtp_input.resize(static_cast<size_t>(2) * width);
+        }
+        if (static_cast<int>(scratch.mtp_latent.size()) < mtp_rank) {
+            scratch.mtp_latent.resize(static_cast<size_t>(mtp_rank));
+        }
+        const float hidden_rms = std::max(photon_simd::rms_f32(hidden, width), 1.0e-6f);
+        const float emb_rms = std::max(photon_simd::rms_f32(token_emb, width), 1.0e-6f);
+        const float inv_h = 1.0f / hidden_rms;
+        const float inv_e = 1.0f / emb_rms;
+        float * inp = scratch.mtp_input.data();
+        for (int i = 0; i < width; ++i) {
+            inp[i] = hidden[i] * inv_h;
+            inp[width + i] = token_emb[i] * inv_e;
+        }
+        photon_simd::matvec_4row_f32(mtp_down.data(), inp, scratch.mtp_latent.data(), mtp_rank, 2 * width);
+        for (int i = 0; i < mtp_rank; ++i) {
+            scratch.mtp_latent[i] = hidden_rms * silu(scratch.mtp_latent[i]);
+        }
+        return hidden_rms;
+    }
+
+    void predict_mtp_into(const float * hidden, const float * token_emb,
+                          int steps, HierarchyScratch & scratch) const {
+        require(steps > 0 && steps <= mtp_steps, "invalid MTP draft step count");
+        if (static_cast<int>(scratch.mtp_states.size()) < steps * width) {
+            scratch.mtp_states.resize(static_cast<size_t>(steps) * width);
+        }
+        predict_mtp_latent_into(hidden, token_emb, scratch);
+        // hidden_rms is already folded into scratch.mtp_latent; run L1d-tiled transposed AXPY per step.
+        for (int s = 0; s < steps; ++s) {
+            const float * u_t = mtp_up_t.data() + static_cast<size_t>(s) * mtp_rank * width;
+            float * dst = scratch.mtp_states.data() + static_cast<size_t>(s) * width;
+            photon_simd::matvec_transposed_tiled_f32(u_t, scratch.mtp_latent.data(), dst, width, mtp_rank);
+        }
     }
 
     std::vector<float> predict_mtp(const std::vector<float> & hidden,
@@ -199,24 +718,10 @@ public:
         require(static_cast<int>(hidden.size()) == width &&
                     static_cast<int>(token_emb.size()) == width,
                 "invalid MTP input state width");
-        const float hidden_rms = std::max(rms(hidden), 1.0e-6f);
-        const float emb_rms = std::max(rms(token_emb), 1.0e-6f);
-        std::vector<float> input(static_cast<size_t>(2) * width);
-        for (int i = 0; i < width; ++i) {
-            input[i] = hidden[i] / hidden_rms;
-            input[width + i] = token_emb[i] / emb_rms;
-        }
-        auto latent = multiply(mtp_down, input);
-        for (float & value : latent) {
-            value = silu(value);
-        }
-        std::vector<float> states(static_cast<size_t>(steps) * width);
-        for (int row = 0; row < steps * width; ++row) {
-            states[row] = hidden_rms * std::inner_product(
-                latent.begin(), latent.end(),
-                mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
-        }
-        return states;
+        HierarchyScratch local_scratch;
+        predict_mtp_into(hidden.data(), token_emb.data(), steps, local_scratch);
+        return std::vector<float>(local_scratch.mtp_states.begin(),
+                                  local_scratch.mtp_states.begin() + static_cast<size_t>(steps) * width);
     }
 
     int chunk = 0;
@@ -234,20 +739,9 @@ private:
                          : (x * std::exp(x)) / (1.0f + std::exp(x));
     }
 
-    static std::vector<float> multiply(const std::vector<float> & matrix, const std::vector<float> & input) {
-        std::vector<float> output(matrix.size() / input.size());
-        for (size_t i = 0; i < output.size(); ++i) {
-            output[i] = std::inner_product(input.begin(), input.end(), matrix.begin() + i * input.size(), 0.0f);
-        }
-        return output;
-    }
-
-    static std::vector<float> normalize(std::vector<float> row, float scale) {
-        const float factor = scale / std::max(rms(row), 1.0e-6f);
-        for (float & value : row) {
-            value *= factor;
-        }
-        return row;
+    static void normalize_inplace(float * row, int n, float target_scale) {
+        const float factor = target_scale / std::max(photon_simd::rms_f32(row, n), 1.0e-6f);
+        photon_simd::scale_f32(row, factor, n);
     }
 
     static constexpr int groups = 4;
@@ -258,10 +752,69 @@ private:
     float scale = 0.0f;
     float salience_scale = 1.0f;
     bool learned_converter = false;
-    std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
-    std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
-    std::vector<float> mtp_down, mtp_up;
+    bool has_chunk_mlp = false;
+    bool has_converter_mlp = false;
+    bool any_prefix = false;
+    std::vector<float> chunk_weights, clamped_chunk_weights, log_chunk_weights;
+    std::vector<float> chunk_down, chunk_up, chunk_up_t, salience;
+    std::vector<float> converter_down, converter_up, converter_up_t, converter_gate, converter_bias;
+    std::vector<float> mtp_down, mtp_up, mtp_up_t;
 };
+
+// Per-vocab cached control token markers to avoid repeated llama_tokenize calls
+// on every prompt in photon_tool_prefix and photon_turn_state.
+struct TemplateMarkers {
+    const llama_vocab * vocab = nullptr;
+    std::array<llama_token, 16> tool_decl{};
+    int tool_decl_count = 0;
+    llama_token end_message = LLAMA_TOKEN_NULL;
+    llama_token msg_user = LLAMA_TOKEN_NULL;
+    llama_token msg_model = LLAMA_TOKEN_NULL;
+    llama_token msg_tool = LLAMA_TOKEN_NULL;
+    llama_token im_start = LLAMA_TOKEN_NULL;
+    llama_token im_end = LLAMA_TOKEN_NULL;
+    llama_token llama3_start_hdr = LLAMA_TOKEN_NULL;
+    llama_token llama3_end_hdr = LLAMA_TOKEN_NULL;
+    llama_token llama3_eot = LLAMA_TOKEN_NULL;
+    llama_token gemma_start = LLAMA_TOKEN_NULL;
+    llama_token gemma_end = LLAMA_TOKEN_NULL;
+};
+
+static const TemplateMarkers & get_template_markers(const llama_vocab * vocab) {
+    thread_local TemplateMarkers cache;
+    if (cache.vocab == vocab && vocab != nullptr) {
+        return cache;
+    }
+    cache = TemplateMarkers{};
+    cache.vocab = vocab;
+    if (vocab == nullptr) {
+        return cache;
+    }
+    const auto single = [&](std::string_view text) -> llama_token {
+        llama_token token = LLAMA_TOKEN_NULL;
+        if (llama_tokenize(vocab, text.data(), text.size(), &token, 1, false, true) != 1) {
+            return LLAMA_TOKEN_NULL;
+        }
+        return token;
+    };
+    constexpr std::string_view declaration = "<|message_system|>tool_declare<|content_xml|>";
+    const int count = llama_tokenize(vocab, declaration.data(), declaration.size(),
+                                     cache.tool_decl.data(), static_cast<int>(cache.tool_decl.size()),
+                                     false, true);
+    cache.tool_decl_count = count > 0 ? count : 0;
+    cache.end_message = single("<|end_message|>");
+    cache.msg_user = single("<|message_user|>");
+    cache.msg_model = single("<|message_model|>");
+    cache.msg_tool = single("<|message_tool|>");
+    cache.im_start = single("<|im_start|>");
+    cache.im_end = single("<|im_end|>");
+    cache.llama3_start_hdr = single("<|start_header_id|>");
+    cache.llama3_end_hdr = single("<|end_header_id|>");
+    cache.llama3_eot = single("<|eot_id|>");
+    cache.gemma_start = single("<start_of_turn>");
+    cache.gemma_end = single("<end_of_turn>");
+    return cache;
+}
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
 // the declaration as a small fixed prefix so the locally decoded tool call
@@ -272,15 +825,15 @@ static std::vector<llama_token> photon_tool_prefix(const llama_vocab * vocab,
     if (archived == 0 || limit == 0) {
         return {};
     }
-    constexpr std::string_view declaration = "<|message_system|>tool_declare<|content_xml|>";
-    constexpr std::string_view end = "<|end_message|>";
-    llama_token start[16], stop;
-    const int count = llama_tokenize(vocab, declaration.data(), declaration.size(), start, 16, false, true);
-    if (count <= 0 || llama_tokenize(vocab, end.data(), end.size(), &stop, 1, false, true) != 1) {
+    const auto & markers = get_template_markers(vocab);
+    const int count = markers.tool_decl_count;
+    const llama_token stop = markers.end_message;
+    if (count <= 0 || stop == LLAMA_TOKEN_NULL) {
         return {};
     }
     const auto header_end = prompt.begin() + std::min(archived, count + 2);
-    const auto first = std::search(prompt.begin(), header_end, start, start + count);
+    const auto first = std::search(prompt.begin(), header_end,
+                                   markers.tool_decl.data(), markers.tool_decl.data() + count);
     if (first == header_end) {
         return {};
     }
@@ -307,17 +860,11 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
     if (limit == 0 || length <= chunk) {
         return result;
     }
-    const auto boundary = [&](std::string_view text) {
-        llama_token token = LLAMA_TOKEN_NULL;
-        if (llama_tokenize(vocab, text.data(), text.size(), &token, 1, false, true) != 1) {
-            return LLAMA_TOKEN_NULL;
-        }
-        return token;
-    };
-    const auto user = boundary("<|message_user|>");
-    const auto model = boundary("<|message_model|>");
-    const auto tool = boundary("<|message_tool|>");
-    const auto end = boundary("<|end_message|>");
+    const auto & markers = get_template_markers(vocab);
+    const auto user = markers.msg_user;
+    const auto model = markers.msg_model;
+    const auto tool = markers.msg_tool;
+    const auto end = markers.end_message;
     const auto user_it = user != LLAMA_TOKEN_NULL
         ? std::find(prompt.rbegin(), prompt.rend(), user) : prompt.rend();
     if (user_it != prompt.rend()) {
@@ -360,7 +907,8 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
         return result;
     }
 
-    // Generalized turn-state preservation for ChatML, Llama-3, and Gemma templates.
+    // Generalized reverse-scan turn-state preservation for ChatML, Llama-3, and Gemma templates.
+    // Scans backwards from the end of prompt and stops immediately at the last "user" turn.
     const auto piece = [&](llama_token tok) {
         char bytes[256];
         const int size = llama_token_to_piece(vocab, tok, bytes, sizeof(bytes), 0, false);
@@ -380,16 +928,18 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
         int end;
         std::string role;
     };
-    std::vector<Turn> turns;
-    const auto collect_newline_turns = [&](std::string_view start_text, std::string_view end_text) {
-        const auto start_tok = boundary(start_text);
+    std::vector<Turn> rev_turns;
+    const auto scan_newline_turns_rev = [&](llama_token start_tok, llama_token end_tok) {
         if (start_tok == LLAMA_TOKEN_NULL) return false;
-        const auto end_tok = boundary(end_text);
-        for (int i = 0; i < length; ++i) {
+        rev_turns.clear();
+        int next_start = length;
+        for (int i = length - 1; i >= 0; --i) {
             if (prompt[i] != start_tok) continue;
+            const int upper_bound = next_start;
+            next_start = i;
             std::string header;
             std::string role;
-            for (int j = i + 1; j < length && header.size() < 24; ++j) {
+            for (int j = i + 1; j < upper_bound && header.size() < 24; ++j) {
                 if (llama_vocab_is_control(vocab, prompt[j])) break;
                 header += piece(prompt[j]);
                 const auto nl = header.find('\n');
@@ -399,31 +949,35 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
                 }
             }
             if (role.empty()) continue;
-            int stop = length;
-            for (int k = i + 1; k < length; ++k) {
-                if (end_tok != LLAMA_TOKEN_NULL && prompt[k] == end_tok) {
-                    stop = k + 1;
-                    break;
-                }
-                if (prompt[k] == start_tok) {
-                    stop = k;
-                    break;
+            int stop = upper_bound;
+            if (end_tok != LLAMA_TOKEN_NULL) {
+                for (int k = i + 1; k < upper_bound; ++k) {
+                    if (prompt[k] == end_tok) {
+                        stop = k + 1;
+                        break;
+                    }
                 }
             }
-            turns.push_back({i, stop, std::move(role)});
+            const bool is_user = (role == "user");
+            rev_turns.push_back({i, stop, std::move(role)});
+            if (is_user) break;
         }
-        return !turns.empty();
+        return !rev_turns.empty();
     };
-    const auto collect_llama3_turns = [&]() {
-        const auto start_tok = boundary("<|start_header_id|>");
-        const auto end_hdr = boundary("<|end_header_id|>");
+    const auto scan_llama3_turns_rev = [&]() {
+        const auto start_tok = markers.llama3_start_hdr;
+        const auto end_hdr = markers.llama3_end_hdr;
         if (start_tok == LLAMA_TOKEN_NULL || end_hdr == LLAMA_TOKEN_NULL) return false;
-        const auto eot = boundary("<|eot_id|>");
-        for (int i = 0; i < length; ++i) {
+        const auto eot = markers.llama3_eot;
+        rev_turns.clear();
+        int next_start = length;
+        for (int i = length - 1; i >= 0; --i) {
             if (prompt[i] != start_tok) continue;
+            const int upper_bound = next_start;
+            next_start = i;
             std::string role;
             int header_end = -1;
-            for (int j = i + 1; j < std::min(length, i + 16); ++j) {
+            for (int j = i + 1; j < std::min(upper_bound, i + 16); ++j) {
                 if (prompt[j] == end_hdr) {
                     header_end = j;
                     break;
@@ -432,66 +986,61 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
                 role += piece(prompt[j]);
             }
             if (header_end < 0) continue;
-            int stop = length;
-            for (int k = header_end + 1; k < length; ++k) {
-                if (eot != LLAMA_TOKEN_NULL && prompt[k] == eot) {
-                    stop = k + 1;
-                    break;
-                }
-                if (prompt[k] == start_tok) {
-                    stop = k;
-                    break;
+            int stop = upper_bound;
+            if (eot != LLAMA_TOKEN_NULL) {
+                for (int k = header_end + 1; k < upper_bound; ++k) {
+                    if (prompt[k] == eot) {
+                        stop = k + 1;
+                        break;
+                    }
                 }
             }
-            turns.push_back({i, stop, std::string(trim_role(role))});
+            std::string trimmed(trim_role(role));
+            const bool is_user = (trimmed == "user");
+            rev_turns.push_back({i, stop, std::move(trimmed)});
+            if (is_user) break;
         }
-        return !turns.empty();
+        return !rev_turns.empty();
     };
 
-    if (!collect_newline_turns("<|im_start|>", "<|im_end|>") &&
-        !collect_llama3_turns() &&
-        !collect_newline_turns("<start_of_turn>", "<end_of_turn>")) {
+    if (!scan_newline_turns_rev(markers.im_start, markers.im_end) &&
+        !scan_llama3_turns_rev() &&
+        !scan_newline_turns_rev(markers.gemma_start, markers.gemma_end)) {
         return result;
     }
-    int user_idx = -1;
-    for (int i = static_cast<int>(turns.size()) - 1; i >= 0; --i) {
-        if (turns[i].role == "user") {
-            user_idx = i;
+    if (rev_turns.back().role != "user") {
+        return result;
+    }
+    // rev_turns is ordered newest-to-oldest, with rev_turns.back() == last "user" turn.
+    const auto & req = rev_turns.back();
+    int tool_rev_idx = -1;
+    for (int i = 0; i + 1 < static_cast<int>(rev_turns.size()); ++i) {
+        if (rev_turns[i].role == "tool" || rev_turns[i].role == "ipython") {
+            tool_rev_idx = i;
             break;
         }
     }
-    if (user_idx < 0) {
-        return result;
-    }
-    int tool_idx = -1;
-    for (int i = static_cast<int>(turns.size()) - 1; i > user_idx; --i) {
-        if (turns[i].role == "tool" || turns[i].role == "ipython") {
-            tool_idx = i;
-            break;
-        }
-    }
-    if (tool_idx < 0) {
-        const int from_request = length - turns[user_idx].start;
+    if (tool_rev_idx < 0) {
+        const int from_request = length - req.start;
         if (from_request <= chunk / 2) {
             result.tail = std::max(tail, from_request);
         }
         return result;
     }
-    int call_start = turns[tool_idx].start;
-    for (int i = tool_idx - 1; i > user_idx; --i) {
-        if (turns[i].role == "assistant" || turns[i].role == "model") {
-            call_start = turns[i].start;
+    int call_start = rev_turns[tool_rev_idx].start;
+    for (int i = tool_rev_idx + 1; i + 1 < static_cast<int>(rev_turns.size()); ++i) {
+        if (rev_turns[i].role == "assistant" || rev_turns[i].role == "model") {
+            call_start = rev_turns[i].start;
             break;
         }
     }
-    const int tool_end = turns[tool_idx].end;
+    const int tool_end = rev_turns[tool_rev_idx].end;
     const int from_call = length - call_start;
     if (from_call <= chunk / 2) {
         result.tail = from_call;
     }
     const int archive_end = length - result.tail;
-    const auto & req = turns[user_idx];
-    if (req.end <= turns[tool_idx].start && req.end <= archive_end && req.end - req.start <= limit / 2) {
+    if (req.end <= rev_turns[tool_rev_idx].start && req.end <= archive_end && req.end - req.start <= limit / 2) {
         result.prefix.insert(result.prefix.end(), prompt.begin() + req.start, prompt.begin() + req.end);
     }
     if (call_start < archive_end && tool_end <= archive_end &&
@@ -611,6 +1160,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
+    const int width = hierarchy.get_width();
     const int length = static_cast<int>(prompt.size());
     const auto * vocab = llama_model_get_vocab(model);
     const int ordinary_tail = hierarchy.prompt_tail > 0 ? (length < chunk ? length : hierarchy.prompt_tail)
@@ -648,6 +1198,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int user_hdr_end = user_header.second;
     const bool use_latent_prefix = hierarchy.has_learned_converter() ||
                                    (teacher && allow_experimental_teacher_prefix);
+    HierarchyScratch scratch;
+    hierarchy.init_scratch(scratch);
     int archived = archive;
     int copied = 0;
     size_t teacher_latent_rows_peak = 0;
@@ -669,12 +1221,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const int hdr_stop = std::min(user_hdr_end, archived);
         const bool has_header = hdr_stop > user_hdr_begin;
         bool moved_header = false;
-        if (use_latent_prefix) {
-            const auto prefix_latents = hierarchy.condition(coarse.hidden());
-            const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
-                [](const std::vector<float> & row) {
-                    return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
-                });
+        if (use_latent_prefix && hierarchy.has_any_prefix()) {
+            const auto coarse_h = coarse.hidden();
+            const auto prefix_view = hierarchy.condition_into(coarse_h.data(), scratch);
+            const bool non_zero_prefix = std::any_of(
+                prefix_view.ptr, prefix_view.ptr + prefix_view.size(),
+                [](float v) { return v != 0.0f; });
             if (non_zero_prefix) {
                 if (header_first && tools.empty() && turn.prefix.empty()) {
                     if (has_header && hdr_stop == user_hdr_end && rendered.end > rendered.begin) {
@@ -690,8 +1242,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                         ++header_first_rebuilds;
                     }
                 }
-                local.prefill_latents(prefix_latents, true, use_mtp);
-                if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, prefix_latents.size());
+                local.prefill_latents_flat(prefix_view.ptr, prefix_view.rows, true, use_mtp);
+                if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, static_cast<size_t>(prefix_view.rows));
             }
         }
         if (!turn.prefix.empty()) {
@@ -709,19 +1261,21 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         if (archived > inst_copy_start) {
             local.append(prompt.data() + inst_copy_start, archived - inst_copy_start);
         }
-        (void)rollover;
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
 
-    std::vector<std::vector<float>> latents;
     constexpr int prefill_batch = 128;
+    std::vector<float> latents_flat(static_cast<size_t>(std::min(complete, prefill_batch)) * width);
+    int batched_count = 0;
     for (int offset = 0, i = 0; offset < archive; ++i) {
         const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
+        hierarchy.summarize_into(weights, prompt.data() + offset, count, scratch,
+                                 latents_flat.data() + static_cast<size_t>(batched_count) * width);
+        ++batched_count;
         offset += count;
-        if (i + 1 == complete || latents.size() == prefill_batch) {
-            coarse.prefill_latents(latents, i + 1 == complete);
-            latents.clear();
+        if (i + 1 == complete || batched_count == prefill_batch) {
+            coarse.prefill_latents_flat(latents_flat.data(), batched_count, i + 1 == complete);
+            batched_count = 0;
         }
     }
     if (complete > 0) {
@@ -777,7 +1331,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                hierarchy.summarize_into(weights, current.data(), consumed, scratch, scratch.mean.data());
+                coarse.step(scratch.mean.data(), width);
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 apply_parent(true);
@@ -794,6 +1349,26 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const bool stochastic = sampling.temperature > 0.0f;
         std::mt19937_64 rng(sampling.seed);
         bool has_rolled_over = false;
+
+        // Opt-in/auto-built Rank-r Bilinear Collapse + Cone-B&B exact argmax for greedy MTP.
+        std::vector<ConeBnBArgmaxIndex> cone_indices;
+        const char * cone_env = std::getenv("PHOTON_CONE_BNB");
+        const bool enable_cone_bnb = !stochastic && (cone_env == nullptr || std::strcmp(cone_env, "0") != 0);
+        if (enable_cone_bnb && hierarchy.mtp_steps > 0 && hierarchy.mtp_rank > 0 && !weights.prefer_gpu_projection) {
+            std::vector<float> collapsed;
+            std::vector<float> out_bias_vec;
+            if (weights.compute_collapsed_mtp(hierarchy.get_mtp_up(), hierarchy.mtp_steps,
+                                              hierarchy.mtp_rank, vocabulary, threads,
+                                              collapsed, out_bias_vec)) {
+                cone_indices.resize(static_cast<size_t>(hierarchy.mtp_steps));
+                const float * bias_ptr = out_bias_vec.empty() ? nullptr : out_bias_vec.data();
+                for (int s = 0; s < hierarchy.mtp_steps; ++s) {
+                    const float * M_s = collapsed.data() + static_cast<size_t>(s) * vocabulary * hierarchy.mtp_rank;
+                    cone_indices[s].build(M_s, vocabulary, hierarchy.mtp_rank, bias_ptr);
+                }
+            }
+        }
+
         const auto sample_next = [&]() -> llama_token {
             if (response.active()) {
                 return response.sample(local, sampler, vocabulary);
@@ -817,13 +1392,16 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         if (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens))) {
             stopped = true;
         }
+        std::vector<llama_token> verify_tokens;
+        verify_tokens.reserve(static_cast<size_t>(hierarchy.mtp_steps) + 1);
         while (!stopped && static_cast<int>(tokens.size()) < budget) {
             current.push_back(token);
             const bool first_transition = coarse.position == 0;
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                hierarchy.summarize_into(weights, current.data(), consumed, scratch, scratch.mean.data());
+                coarse.step(scratch.mean.data(), width);
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
@@ -860,23 +1438,30 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 continue;
             }
 
-            const auto draft_hiddens = hierarchy.predict_mtp(
-                pending_hidden, weights.normalized_embedding(token), k);
-            const auto draft_logits = weights.project_logits(draft_hiddens, k, vocabulary, threads);
-            std::vector<llama_token> verify_tokens;
-            verify_tokens.reserve(static_cast<size_t>(k) + 1);
+            weights.normalized_embedding_into(token, scratch.token_emb.data());
+            verify_tokens.clear();
             verify_tokens.push_back(token);
             std::vector<std::vector<double>> draft_probs;
-            if (stochastic) {
-                draft_probs.reserve(k);
-            }
-            for (int j = 0; j < k; ++j) {
+            if (!cone_indices.empty()) {
+                hierarchy.predict_mtp_latent_into(pending_hidden.data(), scratch.token_emb.data(), scratch);
+                for (int j = 0; j < k; ++j) {
+                    verify_tokens.push_back(cone_indices[j].argmax(scratch.mtp_latent.data()));
+                }
+            } else {
+                hierarchy.predict_mtp_into(pending_hidden.data(), scratch.token_emb.data(), k, scratch);
+                const auto draft_logits = weights.project_logits_ptr(
+                    scratch.mtp_states.data(), k, vocabulary, threads);
                 if (stochastic) {
-                    auto q = softmax_top_p(draft_logits[j], sampling.temperature, sampling.top_p);
-                    verify_tokens.push_back(sample_categorical(q, rng));
-                    draft_probs.push_back(std::move(q));
-                } else {
-                    verify_tokens.push_back(greedy_argmax(draft_logits[j]));
+                    draft_probs.reserve(k);
+                }
+                for (int j = 0; j < k; ++j) {
+                    if (stochastic) {
+                        auto q = softmax_top_p(draft_logits[j], sampling.temperature, sampling.top_p);
+                        verify_tokens.push_back(sample_categorical(q, rng));
+                        draft_probs.push_back(std::move(q));
+                    } else {
+                        verify_tokens.push_back(greedy_argmax(draft_logits[j]));
+                    }
                 }
             }
 
