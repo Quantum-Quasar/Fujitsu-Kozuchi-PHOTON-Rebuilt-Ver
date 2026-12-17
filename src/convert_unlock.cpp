@@ -1,6 +1,7 @@
 #include "gguf.h"
 #include "ggml-backend.h"
 #include "llama.h"
+#include "kv_scheduler.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -627,8 +628,12 @@ class Session {
 public:
     Session(llama_model * model, int limit, int threads, bool embeddings = true, uint32_t max_outputs = 0,
             int rollback = 0, bool compact_kv = false, ggml_backend_sched_eval_callback callback = nullptr,
-            void * callback_data = nullptr)
+            void * callback_data = nullptr, int n_seq_max = 1)
         : ctx(nullptr, llama_free), batch(nullptr, llama_batch_ext_free) {
+        require(n_seq_max >= 1 && n_seq_max <= photon::kv::BitsetSlotAllocator::kMaxSlots,
+                "n_seq_max outside supported range");
+        seq_max = n_seq_max;
+        seq_positions.assign(static_cast<size_t>(seq_max), 0);
         width = llama_model_n_embd_inp(model);
         embeddings_enabled = embeddings;
         use_projected_hidden = embeddings && llama_model_n_embd_out(model) != width;
@@ -639,6 +644,13 @@ public:
         params.n_ubatch = params.n_batch;
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         params.n_outputs_max = max_outputs;
+        if (n_seq_max > 1) {
+            params.n_seq_max = static_cast<uint32_t>(n_seq_max);
+            params.swa_full = true;
+            if (params.n_outputs_max == 0) {
+                params.n_outputs_max = static_cast<uint32_t>(n_seq_max);
+            }
+        }
         params.n_threads = params.n_threads_batch = threads;
         params.n_rs_seq = rollback;
         if (compact_kv) {
@@ -661,7 +673,99 @@ public:
     void reset() {
         llama_memory_clear(llama_get_memory(ctx.get()), false);
         position = 0;
+        std::fill(seq_positions.begin(), seq_positions.end(), 0);
     }
+
+    void append_seq(llama_seq_id seq_id, const llama_token * tokens, int count,
+                    int chunk_size = 0, bool output_last_logits = true) {
+        require(seq_id >= 0 && seq_id < seq_max, "sequence id out of range");
+        if (count <= 0) {
+            return;
+        }
+        const int step_chunk = chunk_size > 0 ? std::min(chunk_size, batch_size) : batch_size;
+        for (int start = 0; start < count; start += step_chunk) {
+            const int length = std::min(step_chunk, count - start);
+            const bool is_last_chunk = (start + length == count);
+            llama_batch_ext_clear(batch.get());
+            for (int i = 0; i < length; ++i) {
+                const int idx = llama_batch_ext_add_token(batch.get(), seq_id, tokens[start + i]);
+                const llama_pos cur_pos = seq_positions[static_cast<size_t>(seq_id)];
+                const llama_pos p[4] = {cur_pos, cur_pos, cur_pos, 0};
+                require(idx >= 0 && llama_batch_ext_set_pos(batch.get(), idx, p),
+                        "could not append sequence token to batch");
+                seq_positions[static_cast<size_t>(seq_id)] = cur_pos + 1;
+            }
+            if (seq_id == 0) {
+                position = seq_positions[0];
+            }
+            if (capture_projected_hidden) {
+                projected_hidden.clear();
+            }
+            if (output_last_logits && is_last_chunk) {
+                require(llama_batch_ext_set_output_logits(batch.get(), length - 1, true),
+                        "could not request sequence logits");
+            }
+            require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
+                    "Inkling sequence evaluation failed");
+        }
+    }
+
+    void copy_prefix_seq(llama_seq_id src_seq, llama_seq_id dst_seq, llama_pos p0, llama_pos p1) {
+        require(src_seq >= 0 && src_seq < seq_max && dst_seq >= 0 && dst_seq < seq_max,
+                "sequence id out of range for prefix copy");
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        llama_memory_seq_cp(mem, src_seq, dst_seq, p0, p1);
+        const llama_pos max_pos = llama_memory_seq_pos_max(mem, dst_seq);
+        seq_positions[static_cast<size_t>(dst_seq)] = max_pos >= 0 ? (max_pos + 1) : 0;
+        if (dst_seq == 0) {
+            position = seq_positions[0];
+        }
+    }
+
+    bool remove_seq(llama_seq_id seq_id, llama_pos p0 = -1, llama_pos p1 = -1) {
+        require(seq_id >= 0 && seq_id < seq_max, "sequence id out of range for removal");
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        if (!llama_memory_seq_rm(mem, seq_id, p0, p1)) {
+            return false;
+        }
+        const llama_pos max_pos = llama_memory_seq_pos_max(mem, seq_id);
+        seq_positions[static_cast<size_t>(seq_id)] = max_pos >= 0 ? (max_pos + 1) : 0;
+        if (seq_id == 0) {
+            position = seq_positions[0];
+        }
+        return true;
+    }
+
+    size_t compact_kv_extents(photon::kv::KvExtentCompactor & compactor, bool force = false) {
+        llama_memory_t mem = llama_get_memory(ctx.get());
+        if (!llama_memory_can_shift(mem)) {
+            return 0;
+        }
+        return compactor.compact_and_apply(
+            [this, mem](const photon::kv::KvExtentCompactor::ShiftOp & op) {
+                llama_memory_seq_add(mem, op.seq_id, op.p0, op.p1, op.delta);
+                if (op.seq_id >= 0 && op.seq_id < seq_max) {
+                    const llama_pos max_pos = llama_memory_seq_pos_max(mem, op.seq_id);
+                    seq_positions[static_cast<size_t>(op.seq_id)] = max_pos >= 0 ? (max_pos + 1) : 0;
+                    if (op.seq_id == 0) {
+                        position = seq_positions[0];
+                    }
+                }
+            },
+            force);
+    }
+
+    llama_pos seq_pos_min(llama_seq_id seq_id) const {
+        require(seq_id >= 0 && seq_id < seq_max, "sequence id out of range");
+        return llama_memory_seq_pos_min(llama_get_memory(ctx.get()), seq_id);
+    }
+
+    llama_pos seq_pos_max(llama_seq_id seq_id) const {
+        require(seq_id >= 0 && seq_id < seq_max, "sequence id out of range");
+        return llama_memory_seq_pos_max(llama_get_memory(ctx.get()), seq_id);
+    }
+
+    int max_sequences() const { return seq_max; }
 
     void synchronize() {
         llama_synchronize(ctx.get());
@@ -934,6 +1038,8 @@ private:
     std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch;
     int width = 0;
     int batch_size = 0;
+    int seq_max = 1;
+    std::vector<llama_pos> seq_positions;
     bool embeddings_enabled = false;
     bool use_projected_hidden = false;
     bool capture_projected_hidden = false;
@@ -2929,7 +3035,8 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
                 {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()},
-                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
+                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()},
+                {"prefix_cache", true}, {"chunk_prefill_size", true}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
@@ -3011,6 +3118,11 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     "header-first requires a portable bundle with a learned converter");
             compact_kv = request.value("compact_kv", false);
             fast_prefill = request.value("fast_prefill", false);
+            const bool prefix_cache = request.value("prefix_cache", false);
+            const int chunk_prefill_size = request.value("chunk_prefill_size", 0);
+            require(chunk_prefill_size >= 0 && chunk_prefill_size <= context_limit,
+                    "chunk-prefill-size must be between 0 and context limit");
+            (void)prefix_cache;
             require(!(compact_kv || fast_prefill) ||
                     (runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
                     "compact-kv and fast-prefill require the learned HierGen generation path");

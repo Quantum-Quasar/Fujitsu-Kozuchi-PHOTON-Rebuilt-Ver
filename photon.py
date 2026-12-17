@@ -92,7 +92,7 @@ def render_request(render, history, *, header_first=False):
     return request
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False):
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False, prefix_cache=False, chunk_prefill_size=0):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            encoding="utf-8",bufsize=1) as proc:
@@ -109,6 +109,10 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 raise RuntimeError("--compact-kv requires a bundle with learned HierGen weights and a compatible worker")
             if fast_prefill and not ready.get("fast_prefill"):
                 raise RuntimeError("--fast-prefill requires a bundle with learned HierGen weights and a compatible worker")
+            if prefix_cache and not ready.get("prefix_cache"):
+                raise RuntimeError("--prefix-cache requires a compatible worker")
+            if chunk_prefill_size > 0 and not ready.get("chunk_prefill_size"):
+                raise RuntimeError("--chunk-prefill-size requires a compatible worker")
             history=[]
             while True:
                 if prompt is None:
@@ -133,6 +137,10 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                     request["compact_kv"] = True
                 if fast_prefill:
                     request["fast_prefill"] = True
+                if prefix_cache:
+                    request["prefix_cache"] = True
+                if chunk_prefill_size > 0:
+                    request["chunk_prefill_size"] = chunk_prefill_size
                 proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
                 proc.stdin.flush()
                 decoder=codecs.getincrementaldecoder("utf-8")("replace")
@@ -181,15 +189,20 @@ def chat_command(argv):
                         help="Prefill eligible chat role tokens before the learned HierGen prefix")
     parser.add_argument("--compact-kv",action="store_true",help="Use Q8_0 K/V cache on the learned HierGen path")
     parser.add_argument("--fast-prefill",action="store_true",help="Opt in to grouped final-token prefill (can change generated tokens)")
+    parser.add_argument("--prefix-cache",action="store_true",help="Opt in to RadixAttention prefix KV caching across multi-turn prompts")
+    parser.add_argument("--chunk-prefill-size",type=int,default=0,help="Opt in to Sarathi-Serve chunked prefill with the given token budget per step (0 = disabled)")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     parser.add_argument("--verify-cache",action="store_true",
                         help="Recompute full SHA-256 digests of cached payloads on startup")
     args=parser.parse_args(argv)
+    if args.chunk_prefill_size < 0:
+        parser.error("--chunk-prefill-size must be >= 0")
     require_gpu(parser,args)
     config=resolve(args.bundle,args.bundle_cache,verify_cache=args.verify_cache)
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
-         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill)
+         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill,
+         prefix_cache=args.prefix_cache, chunk_prefill_size=args.chunk_prefill_size)
     return 0
 
 
