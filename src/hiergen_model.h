@@ -990,3 +990,434 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     return result;
 }
+
+// === BEGIN TURBOQUANT_KV ===
+// TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate
+// (Zandieh et al., ICLR 2026, arXiv:2504.19874).
+// Applies a fast Walsh-Hadamard random sign-flip rotation R = (1/sqrt(P)) * H * diag(s),
+// followed by 3-bit Lloyd-Max Gaussian-optimal scalar quantization + 1-bit QJL
+// sign-projection residual for unbiased inner-product estimation E[<q, k_hat>] = <q, k>
+// at ~3.5-4.0 bits/coord (~4.3x-5.2x compression vs FP16).
+class TurboQuantKV {
+public:
+    struct QuantizedKey {
+        uint16_t norm_fp16 = 0;
+        uint16_t residual_norm_fp16 = 0;
+        // 4 bits/coord: low 3 bits = 3-bit Lloyd-Max centroid index, bit 3 = 1-bit QJL sign.
+        std::vector<uint8_t> packed;
+
+        size_t byte_size() const {
+            return sizeof(norm_fp16) + sizeof(residual_norm_fp16) + packed.size();
+        }
+    };
+
+    struct QuantizedValue {
+        uint16_t norm_fp16 = 0;
+        // Tightly bit-packed 3-bit Lloyd-Max centroid indices.
+        std::vector<uint8_t> packed;
+
+        size_t byte_size() const {
+            return sizeof(norm_fp16) + packed.size();
+        }
+    };
+
+    explicit TurboQuantKV(int head_dim, uint64_t seed = 0x9E3779B97F4A7C15ULL)
+        : head_dim_(head_dim) {
+        if (head_dim <= 0) {
+            throw std::invalid_argument("TurboQuantKV: head_dim must be positive");
+        }
+        padded_dim_ = 2;
+        while (padded_dim_ < head_dim_) {
+            padded_dim_ <<= 1;
+        }
+        sqrt_p_ = std::sqrt(static_cast<float>(padded_dim_));
+        inv_sqrt_p_ = 1.0f / sqrt_p_;
+
+        uint64_t state = seed;
+        signs_.resize(static_cast<size_t>(padded_dim_));
+        for (int i = 0; i < padded_dim_; ++i) {
+            signs_[static_cast<size_t>(i)] = (splitmix64(state) & 1ULL) ? 1.0f : -1.0f;
+        }
+
+        // Precompute P x P i.i.d. N(0, 1) QJL projection matrix S.
+        const size_t total = static_cast<size_t>(padded_dim_) * static_cast<size_t>(padded_dim_);
+        qjl_proj_.resize(total);
+        for (size_t i = 0; i < total; i += 2) {
+            const float u1 = std::max(uniform01(state), 1.0e-7f);
+            const float u2 = uniform01(state);
+            const float r = std::sqrt(-2.0f * std::log(u1));
+            const float theta = 6.2831853071795864769f * u2;
+            qjl_proj_[i] = r * std::cos(theta);
+            if (i + 1 < total) {
+                qjl_proj_[i + 1] = r * std::sin(theta);
+            }
+        }
+    }
+
+    int head_dim() const { return head_dim_; }
+    int padded_dim() const { return padded_dim_; }
+    size_t size() const { return keys_.size(); }
+
+    void clear() {
+        keys_.clear();
+        values_.clear();
+    }
+
+    void reserve(size_t n) {
+        keys_.reserve(n);
+        values_.reserve(n);
+    }
+
+    QuantizedKey quantize_key(const float * k) const {
+        QuantizedKey out;
+        out.packed.assign(static_cast<size_t>(padded_dim_ / 2), 0u);
+
+        std::vector<float> y = rotate_forward(k);
+        double norm_sq = 0.0;
+        for (float v : y) {
+            norm_sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float norm = static_cast<float>(std::sqrt(norm_sq));
+        out.norm_fp16 = float_to_fp16(norm);
+        const float norm_q = fp16_to_float(out.norm_fp16);
+        if (norm_q <= 1.0e-12f) {
+            out.residual_norm_fp16 = 0;
+            return out;
+        }
+
+        const float inv_norm = 1.0f / norm_q;
+        std::vector<uint8_t> idx(static_cast<size_t>(padded_dim_));
+        std::vector<float> residual(static_cast<size_t>(padded_dim_));
+        double res_sq = 0.0;
+        for (int i = 0; i < padded_dim_; ++i) {
+            const float z = y[static_cast<size_t>(i)] * inv_norm * sqrt_p_;
+            const uint8_t q = quantize_lloyd_max_3bit(z);
+            idx[static_cast<size_t>(i)] = q;
+            const float k_hat_rot = norm_q * inv_sqrt_p_ * kCentroids3Bit[q];
+            const float r = y[static_cast<size_t>(i)] - k_hat_rot;
+            residual[static_cast<size_t>(i)] = r;
+            res_sq += static_cast<double>(r) * static_cast<double>(r);
+        }
+        const float res_norm = static_cast<float>(std::sqrt(res_sq));
+        out.residual_norm_fp16 = float_to_fp16(res_norm);
+
+        // 1-bit QJL sign projection of the rotated residual: z_j = sign((S * r)_j).
+        for (int j = 0; j < padded_dim_; ++j) {
+            const float * row = qjl_proj_.data() + static_cast<size_t>(j) * static_cast<size_t>(padded_dim_);
+            float dot = 0.0f;
+            for (int i = 0; i < padded_dim_; ++i) {
+                dot += row[i] * residual[static_cast<size_t>(i)];
+            }
+            const uint8_t qjl_bit = (dot >= 0.0f) ? 1u : 0u;
+            const uint8_t nibble = static_cast<uint8_t>((qjl_bit << 3) | (idx[static_cast<size_t>(j)] & 0x7u));
+            const size_t byte_idx = static_cast<size_t>(j >> 1);
+            if ((j & 1) == 0) {
+                out.packed[byte_idx] |= nibble;
+            } else {
+                out.packed[byte_idx] |= static_cast<uint8_t>(nibble << 4);
+            }
+        }
+        return out;
+    }
+
+    QuantizedValue quantize_value(const float * v) const {
+        QuantizedValue out;
+        out.packed.assign(static_cast<size_t>((3 * padded_dim_ + 7) / 8), 0u);
+
+        std::vector<float> y = rotate_forward(v);
+        double norm_sq = 0.0;
+        for (float val : y) {
+            norm_sq += static_cast<double>(val) * static_cast<double>(val);
+        }
+        const float norm = static_cast<float>(std::sqrt(norm_sq));
+        out.norm_fp16 = float_to_fp16(norm);
+        const float norm_q = fp16_to_float(out.norm_fp16);
+        if (norm_q <= 1.0e-12f) {
+            return out;
+        }
+
+        const float inv_norm = 1.0f / norm_q;
+        for (int i = 0; i < padded_dim_; ++i) {
+            const float z = y[static_cast<size_t>(i)] * inv_norm * sqrt_p_;
+            const uint8_t q = quantize_lloyd_max_3bit(z);
+            const size_t bit_pos = static_cast<size_t>(i) * 3u;
+            const size_t byte_idx = bit_pos >> 3;
+            const unsigned shift = static_cast<unsigned>(bit_pos & 7u);
+            const uint16_t bits = static_cast<uint16_t>(q) << shift;
+            out.packed[byte_idx] |= static_cast<uint8_t>(bits & 0xFFu);
+            if (shift > 5u && byte_idx + 1 < out.packed.size()) {
+                out.packed[byte_idx + 1] |= static_cast<uint8_t>((bits >> 8) & 0xFFu);
+            }
+        }
+        return out;
+    }
+
+    void append(const float * k, const float * v) {
+        keys_.push_back(quantize_key(k));
+        values_.push_back(quantize_value(v));
+    }
+
+    const QuantizedKey & key_at(size_t idx) const { return keys_.at(idx); }
+    const QuantizedValue & value_at(size_t idx) const { return values_.at(idx); }
+
+    std::vector<float> dequantize_key_mse(const QuantizedKey & qk) const {
+        const float norm = fp16_to_float(qk.norm_fp16);
+        std::vector<float> y_hat(static_cast<size_t>(padded_dim_), 0.0f);
+        if (norm <= 1.0e-12f) {
+            return std::vector<float>(static_cast<size_t>(head_dim_), 0.0f);
+        }
+        const float scale = norm * inv_sqrt_p_;
+        for (int i = 0; i < padded_dim_; ++i) {
+            const uint8_t nibble = unpack_nibble(qk.packed, i);
+            y_hat[static_cast<size_t>(i)] = scale * kCentroids3Bit[nibble & 0x7u];
+        }
+        return rotate_inverse(y_hat);
+    }
+
+    std::vector<float> dequantize_key(const QuantizedKey & qk) const {
+        const float norm = fp16_to_float(qk.norm_fp16);
+        if (norm <= 1.0e-12f) {
+            return std::vector<float>(static_cast<size_t>(head_dim_), 0.0f);
+        }
+        const float res_norm = fp16_to_float(qk.residual_norm_fp16);
+        const float mse_scale = norm * inv_sqrt_p_;
+        const float qjl_scale = (kSqrtPiOver2 / static_cast<float>(padded_dim_)) * res_norm;
+
+        std::vector<float> y_hat(static_cast<size_t>(padded_dim_), 0.0f);
+        std::vector<float> z_qjl(static_cast<size_t>(padded_dim_), 0.0f);
+        for (int i = 0; i < padded_dim_; ++i) {
+            const uint8_t nibble = unpack_nibble(qk.packed, i);
+            y_hat[static_cast<size_t>(i)] = mse_scale * kCentroids3Bit[nibble & 0x7u];
+            z_qjl[static_cast<size_t>(i)] = (nibble & 0x8u) ? 1.0f : -1.0f;
+        }
+        if (res_norm > 1.0e-12f) {
+            for (int j = 0; j < padded_dim_; ++j) {
+                const float * row = qjl_proj_.data() + static_cast<size_t>(j) * static_cast<size_t>(padded_dim_);
+                const float coeff = qjl_scale * z_qjl[static_cast<size_t>(j)];
+                for (int i = 0; i < padded_dim_; ++i) {
+                    y_hat[static_cast<size_t>(i)] += coeff * row[i];
+                }
+            }
+        }
+        return rotate_inverse(y_hat);
+    }
+
+    std::vector<float> dequantize_value(const QuantizedValue & qv) const {
+        const float norm = fp16_to_float(qv.norm_fp16);
+        if (norm <= 1.0e-12f) {
+            return std::vector<float>(static_cast<size_t>(head_dim_), 0.0f);
+        }
+        std::vector<float> y_hat(static_cast<size_t>(padded_dim_), 0.0f);
+        const float scale = norm * inv_sqrt_p_;
+        for (int i = 0; i < padded_dim_; ++i) {
+            const size_t bit_pos = static_cast<size_t>(i) * 3u;
+            const size_t byte_idx = bit_pos >> 3;
+            const unsigned shift = static_cast<unsigned>(bit_pos & 7u);
+            uint16_t raw = qv.packed[byte_idx];
+            if (shift > 5u && byte_idx + 1 < qv.packed.size()) {
+                raw |= static_cast<uint16_t>(qv.packed[byte_idx + 1]) << 8;
+            }
+            const uint8_t q = static_cast<uint8_t>((raw >> shift) & 0x7u);
+            y_hat[static_cast<size_t>(i)] = scale * kCentroids3Bit[q];
+        }
+        return rotate_inverse(y_hat);
+    }
+
+    // Unbiased inner-product estimator E[<q, k_hat>] = <q, k>.
+    float inner_product(const float * q, const QuantizedKey & qk) const {
+        const std::vector<float> q_rot = rotate_forward(q);
+        const std::vector<float> q_qjl = project_qjl(q_rot);
+        return score_prepared(q_rot, q_qjl, qk);
+    }
+
+    std::vector<float> score_all(const float * q) const {
+        const std::vector<float> q_rot = rotate_forward(q);
+        const std::vector<float> q_qjl = project_qjl(q_rot);
+        std::vector<float> scores(keys_.size());
+        for (size_t t = 0; t < keys_.size(); ++t) {
+            scores[t] = score_prepared(q_rot, q_qjl, keys_[t]);
+        }
+        return scores;
+    }
+
+    size_t total_bytes() const {
+        size_t total = 0;
+        for (const auto & k : keys_) {
+            total += k.byte_size();
+        }
+        for (const auto & v : values_) {
+            total += v.byte_size();
+        }
+        return total;
+    }
+
+    size_t fp16_bytes() const {
+        return keys_.size() * static_cast<size_t>(head_dim_) * 4u;
+    }
+
+    double compression_ratio_vs_fp16() const {
+        const size_t tb = total_bytes();
+        return tb > 0 ? static_cast<double>(fp16_bytes()) / static_cast<double>(tb) : 0.0;
+    }
+
+private:
+    static constexpr float kSqrtPiOver2 = 1.2533141373155001f;
+    static constexpr std::array<float, 8> kCentroids3Bit = {
+        -2.151946f, -1.343909f, -0.756005f, -0.245094f,
+         0.245094f,  0.756005f,  1.343909f,  2.151946f
+    };
+    static constexpr std::array<float, 7> kBoundaries3Bit = {
+        -1.747928f, -1.049957f, -0.500550f, 0.0f,
+         0.500550f,  1.049957f,  1.747928f
+    };
+
+    static uint64_t splitmix64(uint64_t & x) {
+        uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    static float uniform01(uint64_t & state) {
+        return static_cast<float>((splitmix64(state) >> 40) * (1.0 / 16777216.0));
+    }
+
+    static uint8_t quantize_lloyd_max_3bit(float z) {
+        uint8_t idx = 0;
+        for (size_t b = 0; b < kBoundaries3Bit.size(); ++b) {
+            idx += static_cast<uint8_t>(z >= kBoundaries3Bit[b]);
+        }
+        return idx;
+    }
+
+    static uint8_t unpack_nibble(const std::vector<uint8_t> & packed, int i) {
+        const uint8_t byte = packed[static_cast<size_t>(i >> 1)];
+        return (i & 1) == 0 ? static_cast<uint8_t>(byte & 0x0Fu)
+                            : static_cast<uint8_t>((byte >> 4) & 0x0Fu);
+    }
+
+    static uint16_t float_to_fp16(float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        const uint32_t sign = (bits >> 16) & 0x8000u;
+        int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = bits & 0x007FFFFFu;
+        if (exp <= 0) {
+            if (exp < -10) {
+                return static_cast<uint16_t>(sign);
+            }
+            mant |= 0x00800000u;
+            const uint32_t shift = static_cast<uint32_t>(14 - exp);
+            return static_cast<uint16_t>(sign | ((mant + (1u << (shift - 1u))) >> shift));
+        }
+        if (exp >= 31) {
+            return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    }
+
+    static float fp16_to_float(uint16_t h) {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) {
+                bits = sign;
+            } else {
+                exp = 1;
+                while ((mant & 0x0400u) == 0) {
+                    mant <<= 1;
+                    --exp;
+                }
+                mant &= 0x03FFu;
+                bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    }
+
+    void fwht_inplace(std::vector<float> & v) const {
+        for (int len = 1; len < padded_dim_; len <<= 1) {
+            for (int i = 0; i < padded_dim_; i += (len << 1)) {
+                for (int j = 0; j < len; ++j) {
+                    const float a = v[static_cast<size_t>(i + j)];
+                    const float b = v[static_cast<size_t>(i + j + len)];
+                    v[static_cast<size_t>(i + j)] = a + b;
+                    v[static_cast<size_t>(i + j + len)] = a - b;
+                }
+            }
+        }
+    }
+
+    std::vector<float> rotate_forward(const float * x) const {
+        std::vector<float> v(static_cast<size_t>(padded_dim_), 0.0f);
+        for (int i = 0; i < head_dim_; ++i) {
+            v[static_cast<size_t>(i)] = x[i] * signs_[static_cast<size_t>(i)];
+        }
+        fwht_inplace(v);
+        for (float & val : v) {
+            val *= inv_sqrt_p_;
+        }
+        return v;
+    }
+
+    std::vector<float> rotate_inverse(const std::vector<float> & y) const {
+        std::vector<float> v = y;
+        fwht_inplace(v);
+        std::vector<float> out(static_cast<size_t>(head_dim_));
+        for (int i = 0; i < head_dim_; ++i) {
+            out[static_cast<size_t>(i)] = v[static_cast<size_t>(i)] * inv_sqrt_p_ * signs_[static_cast<size_t>(i)];
+        }
+        return out;
+    }
+
+    std::vector<float> project_qjl(const std::vector<float> & q_rot) const {
+        std::vector<float> q_qjl(static_cast<size_t>(padded_dim_), 0.0f);
+        for (int j = 0; j < padded_dim_; ++j) {
+            const float * row = qjl_proj_.data() + static_cast<size_t>(j) * static_cast<size_t>(padded_dim_);
+            float dot = 0.0f;
+            for (int i = 0; i < padded_dim_; ++i) {
+                dot += row[i] * q_rot[static_cast<size_t>(i)];
+            }
+            q_qjl[static_cast<size_t>(j)] = dot;
+        }
+        return q_qjl;
+    }
+
+    float score_prepared(const std::vector<float> & q_rot,
+                         const std::vector<float> & q_qjl,
+                         const QuantizedKey & qk) const {
+        const float norm = fp16_to_float(qk.norm_fp16);
+        if (norm <= 1.0e-12f) {
+            return 0.0f;
+        }
+        const float res_norm = fp16_to_float(qk.residual_norm_fp16);
+        float mse_dot = 0.0f;
+        float qjl_dot = 0.0f;
+        for (int i = 0; i < padded_dim_; ++i) {
+            const uint8_t nibble = unpack_nibble(qk.packed, i);
+            mse_dot += q_rot[static_cast<size_t>(i)] * kCentroids3Bit[nibble & 0x7u];
+            qjl_dot += q_qjl[static_cast<size_t>(i)] * ((nibble & 0x8u) ? 1.0f : -1.0f);
+        }
+        const float mse_term = (norm * inv_sqrt_p_) * mse_dot;
+        const float qjl_term = (kSqrtPiOver2 / static_cast<float>(padded_dim_)) * res_norm * qjl_dot;
+        return mse_term + qjl_term;
+    }
+
+    int head_dim_ = 0;
+    int padded_dim_ = 0;
+    float sqrt_p_ = 1.0f;
+    float inv_sqrt_p_ = 1.0f;
+    std::vector<float> signs_;
+    std::vector<float> qjl_proj_;
+    std::vector<QuantizedKey> keys_;
+    std::vector<QuantizedValue> values_;
+};
+// === END TURBOQUANT_KV ===
