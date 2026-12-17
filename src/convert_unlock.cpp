@@ -992,6 +992,518 @@ struct RenderedUserSpan {
     int end = 0;
 };
 
+// BEGIN_PHOTON_R12_ENTITY_COREF_GRAPH
+// Lightweight entity-coreference graph for incremental rollover-time recall:
+// - Union-Find alias binding for `X (Y)`, `X = Y` / `X := Y`, and compound sub-atoms
+// - Bounded Centering Stack (Grosz et al.) for cross-boundary pronoun resolution
+// - 1-hop inverted postings lookup (canonical root -> sorted span/record IDs)
+class EntityCorefGraph {
+public:
+    static constexpr size_t kMaxCenteringStack = 8;
+
+    void clear() {
+        atom_to_id.clear();
+        parent.clear();
+        rank.clear();
+        root_postings.clear();
+        subatom_to_roots.clear();
+        centering_stack.clear();
+    }
+
+    size_t entity_count() const {
+        return parent.size();
+    }
+
+    size_t centering_depth() const {
+        return centering_stack.size();
+    }
+
+    // Bind two entity mentions/aliases into the same Union-Find equivalence class
+    // and eagerly merge their 1-hop postings into the new canonical root.
+    int bind_alias(std::string_view a, std::string_view b) {
+        const std::string na = normalize_entity(a);
+        const std::string nb = normalize_entity(b);
+        if (na.empty() && nb.empty()) return -1;
+        if (na.empty()) return intern(nb);
+        if (nb.empty()) return intern(na);
+        const int ia = intern(na);
+        const int ib = intern(nb);
+        return unite(ia, ib);
+    }
+
+    // Check if two surface mentions resolve to the same canonical entity root.
+    bool are_coreferent(std::string_view a, std::string_view b) const {
+        const int ra = resolve_root_const(a);
+        const int rb = resolve_root_const(b);
+        return ra >= 0 && ra == rb;
+    }
+
+    // Ingest a record/span text (including newly rolled-over chunks) in O(L) time:
+    // extracts `X (Y)` and `X = Y` aliases, compound sub-atoms, salient entity
+    // mentions (updating the bounded Centering Stack), and resolves cross-boundary
+    // pronouns to the top of the Centering Stack.
+    void ingest_span(int span_id, std::string_view text) {
+        if (span_id < 0 || text.empty()) return;
+
+        std::vector<int> span_centers;
+        const auto queue_center = [&](int root) {
+            if (root >= 0 && std::find(span_centers.begin(), span_centers.end(), root) == span_centers.end()) {
+                span_centers.push_back(root);
+            }
+        };
+        const auto record_entity = [&](std::string_view raw, bool push_center) -> int {
+            const std::string norm = normalize_entity(raw);
+            if (norm.size() < 2 || is_stopword(norm) || is_pronoun(norm)) return -1;
+            const int id = intern(norm);
+            const int root = find(id);
+            add_posting(root, span_id);
+            index_compound_subatoms(norm, root, span_id);
+            if (push_center) {
+                queue_center(root);
+            }
+            return root;
+        };
+
+        // 1. Scan `X (Y)` parenthetical alias definitions.
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] != '(') continue;
+            const size_t close = text.find(')', i + 1);
+            if (close == std::string_view::npos || close <= i + 1 || close - i - 1 > 48) continue;
+            const std::string_view inside = trim_ws(text.substr(i + 1, close - i - 1));
+            if (inside.empty() || inside.find('(') != std::string_view::npos) continue;
+            const std::string_view left = extract_left_entity(text, i);
+            if (!left.empty()) {
+                const int root = bind_alias(left, inside);
+                if (root >= 0) {
+                    add_posting(root, span_id);
+                    index_compound_subatoms(normalize_entity(left), root, span_id);
+                    index_compound_subatoms(normalize_entity(inside), root, span_id);
+                    queue_center(root);
+                }
+            }
+            i = close;
+        }
+
+        // 2. Scan `X = Y` and `X := Y` explicit bindings.
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] != '=') continue;
+            if (i + 1 < text.size() && text[i + 1] == '=') {
+                ++i;
+                continue;
+            }
+            const size_t lhs_end = (i > 0 && text[i - 1] == ':') ? i - 1 : i;
+            const std::string_view left = extract_left_entity(text, lhs_end);
+            const std::string_view right = extract_right_entity(text, i + 1);
+            if (!left.empty() && !right.empty()) {
+                const int root = bind_alias(left, right);
+                if (root >= 0) {
+                    add_posting(root, span_id);
+                    index_compound_subatoms(normalize_entity(left), root, span_id);
+                    index_compound_subatoms(normalize_entity(right), root, span_id);
+                    queue_center(root);
+                }
+            }
+        }
+
+        // 3. Scan salient entities (identifiers, capitalized phrases) & pronouns.
+        bool saw_pronoun = false;
+        bool introduced_salient_before_pronoun = false;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            while (pos < text.size() && !is_entity_char(static_cast<unsigned char>(text[pos]))) {
+                ++pos;
+            }
+            if (pos >= text.size()) break;
+            const size_t start = pos;
+            while (pos < text.size() && is_entity_char(static_cast<unsigned char>(text[pos]))) {
+                ++pos;
+            }
+            const std::string_view tok = text.substr(start, pos - start);
+            const std::string norm = normalize_entity(tok);
+            if (norm.empty()) continue;
+
+            if (is_pronoun(norm)) {
+                saw_pronoun = true;
+                // Resolve cross-boundary pronoun to the most salient antecedent on
+                // the bounded Centering Stack when no new subject overrode it first.
+                if (!introduced_salient_before_pronoun && !centering_stack.empty()) {
+                    const int center_root = find(centering_stack.back());
+                    add_posting(center_root, span_id);
+                }
+                continue;
+            }
+
+            const bool is_code_like = has_digit_or_sep(tok);
+            const bool is_cap = is_upper_ascii(static_cast<unsigned char>(tok[0])) && tok.size() >= 2;
+            const bool is_known = atom_to_id.find(norm) != atom_to_id.end();
+            if (is_code_like || is_known || (is_cap && start > 0 && !is_sentence_start(text, start))) {
+                const int r = record_entity(tok, true);
+                if (r >= 0 && !saw_pronoun) {
+                    introduced_salient_before_pronoun = true;
+                }
+                // Also bind 2-word capitalized proper noun phrases (e.g. "Elena Rostova").
+                if (is_cap && !is_code_like) {
+                    size_t next_ws = pos;
+                    while (next_ws < text.size() && text[next_ws] == ' ') ++next_ws;
+                    if (next_ws > pos && next_ws < text.size() &&
+                        is_upper_ascii(static_cast<unsigned char>(text[next_ws]))) {
+                        size_t next_end = next_ws;
+                        while (next_end < text.size() &&
+                               is_entity_char(static_cast<unsigned char>(text[next_end]))) {
+                            ++next_end;
+                        }
+                        const std::string_view full_phrase = text.substr(start, next_end - start);
+                        const std::string full_norm = normalize_entity(full_phrase);
+                        if (!full_norm.empty()) {
+                            const int phrase_root = record_entity(full_phrase, true);
+                            if (phrase_root >= 0 && r >= 0) {
+                                unite(phrase_root, r);
+                            }
+                        }
+                    }
+                }
+            } else if (is_cap && start == 0 && !is_stopword(norm)) {
+                // Sentence-initial capitalized word: check if followed by another capitalized word
+                // (e.g. "Project Helios ..." or "Elena Rostova ...").
+                size_t next_ws = pos;
+                while (next_ws < text.size() && text[next_ws] == ' ') ++next_ws;
+                if (next_ws > pos && next_ws < text.size() &&
+                    is_upper_ascii(static_cast<unsigned char>(text[next_ws]))) {
+                    size_t next_end = next_ws;
+                    while (next_end < text.size() &&
+                           is_entity_char(static_cast<unsigned char>(text[next_end]))) {
+                        ++next_end;
+                    }
+                    const std::string_view full_phrase = text.substr(start, next_end - start);
+                    const int phrase_root = record_entity(full_phrase, true);
+                    if (phrase_root >= 0 && !saw_pronoun) {
+                        introduced_salient_before_pronoun = true;
+                    }
+                }
+            }
+        }
+        // Centering Theory (Grosz et al.): push span entities in reverse grammatical
+        // order so the subject / first-mentioned entity (Cp) sits at stack top.
+        for (auto it = span_centers.rbegin(); it != span_centers.rend(); ++it) {
+            push_centering(find(*it));
+        }
+    }
+
+    // Sub-microsecond 1-hop inverted postings lookup for a single entity/alias/sub-atom.
+    const std::vector<int> & lookup_postings(std::string_view entity) const {
+        static const std::vector<int> kEmpty;
+        const std::string norm = normalize_entity(entity);
+        if (norm.empty()) return kEmpty;
+        const auto it = atom_to_id.find(norm);
+        if (it != atom_to_id.end()) {
+            const int root = find_const(it->second);
+            return root_postings[static_cast<size_t>(root)];
+        }
+        const auto sit = subatom_to_roots.find(norm);
+        if (sit != subatom_to_roots.end() && !sit->second.empty()) {
+            const int root = find_const(sit->second.front());
+            return root_postings[static_cast<size_t>(root)];
+        }
+        return kEmpty;
+    }
+
+    // Lookup all deduplicated span IDs matching any entity, alias, or compound sub-atom
+    // referenced in `query_text`.
+    std::vector<int> lookup_query_spans(std::string_view query_text) const {
+        std::vector<int> result;
+        if (query_text.empty() || parent.empty()) return result;
+
+        const auto append_vec = [&](const std::vector<int> & vec) {
+            result.insert(result.end(), vec.begin(), vec.end());
+        };
+
+        std::vector<std::string> raw_tokens;
+        size_t pos = 0;
+        while (pos < query_text.size()) {
+            while (pos < query_text.size() &&
+                   !is_entity_char(static_cast<unsigned char>(query_text[pos]))) {
+                ++pos;
+            }
+            if (pos >= query_text.size()) break;
+            const size_t start = pos;
+            while (pos < query_text.size() &&
+                   is_entity_char(static_cast<unsigned char>(query_text[pos]))) {
+                ++pos;
+            }
+            std::string norm = normalize_entity(query_text.substr(start, pos - start));
+            if (norm.size() >= 2 && !is_pronoun(norm)) {
+                if (!is_stopword(norm)) {
+                    append_vec(lookup_postings(norm));
+                    probe_compound_parts(norm, [&](const std::string & part) {
+                        const auto sit = subatom_to_roots.find(part);
+                        if (sit != subatom_to_roots.end()) {
+                            for (int r : sit->second) {
+                                append_vec(root_postings[static_cast<size_t>(find_const(r))]);
+                            }
+                        }
+                    });
+                }
+                raw_tokens.push_back(std::move(norm));
+            }
+        }
+        // Probe adjacent 2-word phrases (e.g. "project helios", "elena rostova").
+        for (size_t i = 0; i + 1 < raw_tokens.size(); ++i) {
+            const std::string bigram = raw_tokens[i] + " " + raw_tokens[i + 1];
+            append_vec(lookup_postings(bigram));
+        }
+
+        if (!result.empty()) {
+            std::sort(result.begin(), result.end());
+            result.erase(std::unique(result.begin(), result.end()), result.end());
+        }
+        return result;
+    }
+
+private:
+    static bool is_upper_ascii(unsigned char c) { return c >= 'A' && c <= 'Z'; }
+    static bool is_lower_ascii(unsigned char c) { return c >= 'a' && c <= 'z'; }
+    static bool is_digit_ascii(unsigned char c) { return c >= '0' && c <= '9'; }
+    static bool is_entity_char(unsigned char c) {
+        return is_upper_ascii(c) || is_lower_ascii(c) || is_digit_ascii(c) ||
+               c == '-' || c == '_' || c >= 128;
+    }
+
+    static bool has_digit_or_sep(std::string_view s) {
+        for (unsigned char c : s) {
+            if (is_digit_ascii(c) || c == '-' || c == '_') return true;
+        }
+        return false;
+    }
+
+    static std::string_view trim_ws(std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+            s.remove_prefix(1);
+        }
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+            s.remove_suffix(1);
+        }
+        return s;
+    }
+
+    static std::string normalize_entity(std::string_view raw) {
+        raw = trim_ws(raw);
+        std::string out;
+        out.reserve(raw.size());
+        bool prev_space = false;
+        for (unsigned char c : raw) {
+            if (is_entity_char(c)) {
+                out.push_back(is_upper_ascii(c) ? static_cast<char>(c + ('a' - 'A'))
+                                                : static_cast<char>(c));
+                prev_space = false;
+            } else if ((c == ' ' || c == '\t') && !out.empty() && !prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        }
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        return out;
+    }
+
+    static bool is_pronoun(const std::string & norm) {
+        return norm == "it" || norm == "its" || norm == "itself" ||
+               norm == "they" || norm == "them" || norm == "their" || norm == "theirs" ||
+               norm == "he" || norm == "him" || norm == "his" ||
+               norm == "she" || norm == "her" || norm == "hers" ||
+               norm == "this" || norm == "that" || norm == "these" || norm == "those";
+    }
+
+    static bool is_stopword(const std::string & norm) {
+        return norm == "the" || norm == "and" || norm == "for" || norm == "with" ||
+               norm == "from" || norm == "into" || norm == "onto" || norm == "over" ||
+               norm == "under" || norm == "what" || norm == "which" || norm == "who" ||
+               norm == "where" || norm == "when" || norm == "how" || norm == "why" ||
+               norm == "does" || norm == "did" || norm == "was" || norm == "were" ||
+               norm == "are" || norm == "has" || norm == "have" || norm == "had" ||
+               norm == "not" || norm == "but" || norm == "all" || norm == "any" ||
+               norm == "can" || norm == "will" || norm == "use" || norm == "uses" ||
+               norm == "requires" || norm == "require" || norm == "operates" ||
+               norm == "project" || norm == "system" || norm == "service" ||
+               norm == "server" || norm == "module" || norm == "record" ||
+               norm == "item" || norm == "node" || norm == "team" || norm == "group" ||
+               norm == "status" || norm == "value" || norm == "type" || norm == "code" ||
+               norm == "name" || norm == "data" || norm == "file" || norm == "lead";
+    }
+
+    static bool is_sentence_start(std::string_view text, size_t pos) {
+        size_t j = pos;
+        while (j > 0 && (text[j - 1] == ' ' || text[j - 1] == '\t')) --j;
+        if (j == 0) return true;
+        const char prev = text[j - 1];
+        return prev == '.' || prev == '!' || prev == '?' || prev == '\n' || prev == ':';
+    }
+
+    static std::string_view extract_left_entity(std::string_view text, size_t end_pos) {
+        size_t end = end_pos;
+        while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+        if (end == 0) return {};
+        size_t start = end;
+        int words = 0;
+        while (start > 0 && words < 3) {
+            size_t w_end = start;
+            while (w_end > 0 && is_entity_char(static_cast<unsigned char>(text[w_end - 1]))) {
+                --w_end;
+            }
+            if (w_end == start) break;
+            const std::string_view w = text.substr(w_end, start - w_end);
+            const std::string wn = normalize_entity(w);
+            if (words > 0 && (is_pronoun(wn) ||
+                              (!is_upper_ascii(static_cast<unsigned char>(w[0])) && !has_digit_or_sep(w)))) {
+                break;
+            }
+            start = w_end;
+            ++words;
+            size_t sp = start;
+            while (sp > 0 && text[sp - 1] == ' ') --sp;
+            if (sp == start || sp == 0) break;
+            start = sp;
+        }
+        return trim_ws(text.substr(start, end - start));
+    }
+
+    static std::string_view extract_right_entity(std::string_view text, size_t start_pos) {
+        size_t start = start_pos;
+        while (start < text.size() && (text[start] == ' ' || text[start] == '\t')) ++start;
+        if (start >= text.size()) return {};
+        size_t end = start;
+        int words = 0;
+        while (end < text.size() && words < 3) {
+            size_t w_start = end;
+            while (end < text.size() && is_entity_char(static_cast<unsigned char>(text[end]))) {
+                ++end;
+            }
+            if (end == w_start) break;
+            ++words;
+            size_t sp = end;
+            while (sp < text.size() && text[sp] == ' ') ++sp;
+            if (sp == end || sp >= text.size()) break;
+            if (!is_upper_ascii(static_cast<unsigned char>(text[sp])) &&
+                !is_digit_ascii(static_cast<unsigned char>(text[sp]))) {
+                break;
+            }
+            end = sp;
+        }
+        return trim_ws(text.substr(start, end - start));
+    }
+
+    template <typename Fn>
+    static void probe_compound_parts(const std::string & norm, Fn && fn) {
+        size_t p = 0;
+        while (p < norm.size()) {
+            while (p < norm.size() && (norm[p] == '-' || norm[p] == '_' || norm[p] == ' ')) ++p;
+            const size_t s = p;
+            while (p < norm.size() && norm[p] != '-' && norm[p] != '_' && norm[p] != ' ') ++p;
+            if (p - s >= 3 && p - s < norm.size()) {
+                const std::string part = norm.substr(s, p - s);
+                if (!is_stopword(part) && !is_pronoun(part)) {
+                    fn(part);
+                }
+            }
+        }
+    }
+
+    void index_compound_subatoms(const std::string & norm, int root, int /*span_id*/) {
+        const int canonical = find(root);
+        probe_compound_parts(norm, [&](const std::string & part) {
+            auto & roots = subatom_to_roots[part];
+            if (std::find(roots.begin(), roots.end(), canonical) == roots.end()) {
+                roots.push_back(canonical);
+            }
+        });
+    }
+
+    int intern(const std::string & norm) {
+        auto [it, inserted] = atom_to_id.try_emplace(norm, static_cast<int>(parent.size()));
+        if (inserted) {
+            const int id = it->second;
+            parent.push_back(id);
+            rank.push_back(0);
+            root_postings.emplace_back();
+        }
+        return it->second;
+    }
+
+    int find(int x) {
+        while (parent[static_cast<size_t>(x)] != x) {
+            parent[static_cast<size_t>(x)] = parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+            x = parent[static_cast<size_t>(x)];
+        }
+        return x;
+    }
+
+    int find_const(int x) const {
+        while (parent[static_cast<size_t>(x)] != x) {
+            x = parent[static_cast<size_t>(x)];
+        }
+        return x;
+    }
+
+    int resolve_root_const(std::string_view raw) const {
+        const std::string norm = normalize_entity(raw);
+        if (norm.empty()) return -1;
+        const auto it = atom_to_id.find(norm);
+        return it == atom_to_id.end() ? -1 : find_const(it->second);
+    }
+
+    int unite(int a, int b) {
+        int ra = find(a);
+        int rb = find(b);
+        if (ra == rb) return ra;
+        if (rank[static_cast<size_t>(ra)] < rank[static_cast<size_t>(rb)]) {
+            std::swap(ra, rb);
+        }
+        parent[static_cast<size_t>(rb)] = ra;
+        if (rank[static_cast<size_t>(ra)] == rank[static_cast<size_t>(rb)]) {
+            ++rank[static_cast<size_t>(ra)];
+        }
+        // Eagerly merge rb's postings into ra so 1-hop lookup is O(1).
+        auto & dst = root_postings[static_cast<size_t>(ra)];
+        auto & src = root_postings[static_cast<size_t>(rb)];
+        if (!src.empty()) {
+            dst.insert(dst.end(), src.begin(), src.end());
+            std::sort(dst.begin(), dst.end());
+            dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+            src.clear();
+        }
+        // Remap rb in centering stack if present.
+        for (int & c : centering_stack) {
+            if (find(c) == ra) c = ra;
+        }
+        return ra;
+    }
+
+    void add_posting(int root, int span_id) {
+        auto & list = root_postings[static_cast<size_t>(root)];
+        if (list.empty() || list.back() < span_id) {
+            list.push_back(span_id);
+        } else if (!std::binary_search(list.begin(), list.end(), span_id)) {
+            list.insert(std::lower_bound(list.begin(), list.end(), span_id), span_id);
+        }
+    }
+
+    void push_centering(int root) {
+        const auto it = std::find(centering_stack.begin(), centering_stack.end(), root);
+        if (it != centering_stack.end()) {
+            centering_stack.erase(it);
+        } else if (centering_stack.size() >= kMaxCenteringStack) {
+            centering_stack.erase(centering_stack.begin());
+        }
+        centering_stack.push_back(root);
+    }
+
+    std::unordered_map<std::string, int> atom_to_id;
+    std::vector<int> parent;
+    std::vector<uint8_t> rank;
+    std::vector<std::vector<int>> root_postings;
+    std::unordered_map<std::string, std::vector<int>> subatom_to_roots;
+    std::vector<int> centering_stack;
+};
+// END_PHOTON_R12_ENTITY_COREF_GRAPH
+
 class PromptRecall {
 public:
     PromptRecall(const llama_vocab * vocab, const std::vector<llama_token> & prompt, int limit,
@@ -1256,6 +1768,25 @@ public:
 
     json restored() const { return restored_ranges; }
 
+    // Incremental rollover-time recall refresh: ingest newly archived tokens into
+    // the EntityCorefGraph without rescanning the prompt from scratch.
+    void refresh_on_rollover(const llama_token * new_tokens, int count) {
+        if (limit == 0 || new_tokens == nullptr || count <= 0) return;
+        std::string chunk_text;
+        chunk_text.reserve(static_cast<size_t>(count) * 4);
+        for (int i = 0; i < count; ++i) {
+            if (!llama_vocab_is_control(vocab, new_tokens[i])) {
+                chunk_text += piece(new_tokens[i]);
+            }
+        }
+        if (!chunk_text.empty()) {
+            const int span_id = static_cast<int>(records.size()) + rollover_spans_ingested++;
+            coref_graph.ingest_span(span_id, chunk_text);
+        }
+    }
+
+    const EntityCorefGraph & coref() const { return coref_graph; }
+
     std::pair<int, int> user_header_range() const {
         const auto & s = span();
         if (s.kind != UserSpan::Kind::chatml &&
@@ -1420,9 +1951,10 @@ public:
                     (focused_reference && !record.has_reference) ||
                     std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
                 const uint32_t new_terms = record.terms & ~covered;
-                if (!new_terms) continue;
-                const double value = (record.phrase_score + record_score(record.terms) +
-                                      record_score(new_terms)) * (record.has_reference ? 2 : 1);
+                if (!new_terms && !record.coref_match) continue;
+                const double base_score = record.phrase_score + record_score(record.terms) +
+                                          record_score(new_terms) + (record.coref_match ? 1.5 : 0.0);
+                const double value = base_score * (record.has_reference ? 2 : 1);
                 if (value > best) {
                     best = value;
                     found = i;
@@ -1496,6 +2028,7 @@ private:
         bool excluded;
         bool suffix_excluded;
         bool has_reference;
+        bool coref_match = false;
     };
 
     static std::string ascii_lower(std::string_view text) {
@@ -1842,6 +2375,8 @@ private:
     void build_records(int begin, int end) {
         record_prompt_end = end;
         records.clear();
+        coref_graph.clear();
+        rollover_spans_ingested = 0;
         // Cache token pieces once, including newlines. Never re-tokenize
         // normalized text as evidence.
         std::unordered_map<llama_token,std::string> cache;
@@ -2019,7 +2554,18 @@ private:
                     });
                 }
             }
-            records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference});
+            std::string coref_raw;
+            coref_raw.reserve(static_cast<size_t>(b - a) * 4);
+            for (int i = a; i < b; ++i) coref_raw += cache.at(prompt[i]);
+            const int rec_idx = static_cast<int>(records.size());
+            coref_graph.ingest_span(rec_idx, coref_raw);
+            records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference,false});
+        }
+        const auto coref_hits = coref_graph.lookup_query_spans(query_text);
+        for (int idx : coref_hits) {
+            if (idx >= 0 && static_cast<size_t>(idx) < records.size()) {
+                records[static_cast<size_t>(idx)].coref_match = true;
+            }
         }
     }
 
@@ -2070,6 +2616,8 @@ private:
     int record_prompt_end = -1;
     std::array<double,32> record_weights{};
     std::vector<Record> records;
+    EntityCorefGraph coref_graph;
+    int rollover_spans_ingested = 0;
 };
 
 using TokenObserver = std::function<bool(const std::vector<llama_token> &)>;

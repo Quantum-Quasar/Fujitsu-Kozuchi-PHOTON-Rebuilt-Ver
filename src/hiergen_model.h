@@ -1,5 +1,563 @@
 #pragma once
 
+#include <deque>
+#ifdef PHOTON_R12_PRIMITIVES_ONLY
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#endif
+
+// ============================================================================
+// Round 12 PR 4 Primitives:
+// 1. SubChunkQuestIndex (16-tok min/max sub-envelopes, multi-term anchor Quest
+//    scoring, top-K MaxSim reranking), rrf_fuse_ranks, slice_optimal_answer_span
+// 2. MidTierPyramidBuffer (3-level 1:1 -> 8:1 -> 64:1 context pyramid, K_mid=4)
+// 3. welford_chunk_variance, adaptive_slot_budget ({1,2,4} iso-budget),
+//    route_coarse_latents_by_query (zero-train query-conditioned coarse routing)
+// ============================================================================
+
+struct RankedCandidate {
+    int id = -1;
+    float score = 0.0f;
+};
+
+struct AnswerSpanSlice {
+    int start = 0;
+    int end = 0;
+    float score = 0.0f;
+    float density = 0.0f;
+};
+
+// Reciprocal Rank Fusion over a lexical ranking and a dense/Quest ranking.
+// RRF(d) = w_lex / (k_rrf + r_lex(d)) + w_dense / (k_rrf + r_dense(d))
+static std::vector<RankedCandidate> rrf_fuse_ranks(
+    const std::vector<int> & lexical_ranked_ids,
+    const std::vector<int> & dense_ranked_ids,
+    float k_rrf = 60.0f,
+    float lexical_weight = 1.0f,
+    float dense_weight = 1.0f) {
+    const float k = std::max(1.0f, k_rrf);
+    std::unordered_map<int, float> fused;
+    fused.reserve(lexical_ranked_ids.size() + dense_ranked_ids.size());
+
+    std::unordered_map<int, int> seen_lex;
+    seen_lex.reserve(lexical_ranked_ids.size());
+    for (size_t i = 0; i < lexical_ranked_ids.size(); ++i) {
+        const int id = lexical_ranked_ids[i];
+        if (seen_lex.try_emplace(id, static_cast<int>(i) + 1).second) {
+            fused[id] += lexical_weight / (k + static_cast<float>(i + 1));
+        }
+    }
+
+    std::unordered_map<int, int> seen_dense;
+    seen_dense.reserve(dense_ranked_ids.size());
+    for (size_t i = 0; i < dense_ranked_ids.size(); ++i) {
+        const int id = dense_ranked_ids[i];
+        if (seen_dense.try_emplace(id, static_cast<int>(i) + 1).second) {
+            fused[id] += dense_weight / (k + static_cast<float>(i + 1));
+        }
+    }
+
+    std::vector<RankedCandidate> out;
+    out.reserve(fused.size());
+    for (const auto & kv : fused) {
+        out.push_back({kv.first, kv.second});
+    }
+    std::sort(out.begin(), out.end(), [](const RankedCandidate & a, const RankedCandidate & b) {
+        if (std::abs(a.score - b.score) > 1.0e-7f) return a.score > b.score;
+        return a.id < b.id;
+    });
+    return out;
+}
+
+// O(C) prefix-sum optimal W-token (typically 16-24 tok) answer-span slicer.
+// Finds [start, start + W) maximizing sum(token_scores[start..start+W-1]).
+static AnswerSpanSlice slice_optimal_answer_span(
+    const std::vector<float> & token_scores,
+    int window_len = 20) {
+    const int n = static_cast<int>(token_scores.size());
+    if (n <= 0) return {};
+    const int w = std::clamp(window_len, 1, n);
+    std::vector<double> prefix(static_cast<size_t>(n) + 1, 0.0);
+    for (int i = 0; i < n; ++i) {
+        prefix[static_cast<size_t>(i) + 1] = prefix[static_cast<size_t>(i)] + static_cast<double>(token_scores[static_cast<size_t>(i)]);
+    }
+    int best_start = 0;
+    double best_sum = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i + w <= n; ++i) {
+        const double s = prefix[static_cast<size_t>(i + w)] - prefix[static_cast<size_t>(i)];
+        if (s > best_sum) {
+            best_sum = s;
+            best_start = i;
+        }
+    }
+    return {
+        best_start,
+        best_start + w,
+        static_cast<float>(best_sum),
+        static_cast<float>(best_sum / static_cast<double>(w))
+    };
+}
+
+// 16-token Sub-Chunk Quest Index with multi-term anchor upper-bound scoring,
+// top-K exact MaxSim reranking, and O(C) answer-span slicing.
+class SubChunkQuestIndex {
+public:
+    struct SubChunkEnvelope {
+        int chunk_idx = -1;
+        int sub_idx = 0;
+        int token_start = 0;
+        int token_end = 0;
+        std::vector<float> min_vec;
+        std::vector<float> max_vec;
+    };
+
+    struct ChunkEntry {
+        int chunk_idx = -1;
+        int token_start = 0;
+        int token_count = 0;
+        std::vector<float> token_embs; // flattened [token_count * dim]
+        std::vector<size_t> envelope_indices;
+    };
+
+    explicit SubChunkQuestIndex(int dim = 0, int sub_chunk_size = 16)
+        : emb_dim(dim), sub_size(std::max(1, sub_chunk_size)) {}
+
+    void reset(int dim, int sub_chunk_size = 16) {
+        emb_dim = dim;
+        sub_size = std::max(1, sub_chunk_size);
+        envelopes.clear();
+        chunks.clear();
+        chunk_id_to_slot.clear();
+    }
+
+    int dim() const { return emb_dim; }
+    int sub_chunk_size() const { return sub_size; }
+    size_t num_chunks() const { return chunks.size(); }
+    size_t num_subchunks() const { return envelopes.size(); }
+
+    // Index a 64-token (or partial/rolled-over) chunk into 16-token min/max sub-envelopes.
+    void add_chunk(int chunk_idx, int chunk_token_start, const float * token_embs, int token_count) {
+        if (emb_dim <= 0 || token_embs == nullptr || token_count <= 0) return;
+        const size_t slot = chunks.size();
+        chunk_id_to_slot[chunk_idx] = slot;
+        ChunkEntry entry;
+        entry.chunk_idx = chunk_idx;
+        entry.token_start = chunk_token_start;
+        entry.token_count = token_count;
+        entry.token_embs.assign(token_embs, token_embs + static_cast<size_t>(token_count) * static_cast<size_t>(emb_dim));
+
+        int sub_idx = 0;
+        for (int pos = 0; pos < token_count; pos += sub_size, ++sub_idx) {
+            const int end = std::min(token_count, pos + sub_size);
+            SubChunkEnvelope env;
+            env.chunk_idx = chunk_idx;
+            env.sub_idx = sub_idx;
+            env.token_start = chunk_token_start + pos;
+            env.token_end = chunk_token_start + end;
+            env.min_vec.assign(static_cast<size_t>(emb_dim), std::numeric_limits<float>::infinity());
+            env.max_vec.assign(static_cast<size_t>(emb_dim), -std::numeric_limits<float>::infinity());
+            for (int t = pos; t < end; ++t) {
+                const float * row = token_embs + static_cast<size_t>(t) * static_cast<size_t>(emb_dim);
+                for (int d = 0; d < emb_dim; ++d) {
+                    const float v = row[d];
+                    if (v < env.min_vec[static_cast<size_t>(d)]) env.min_vec[static_cast<size_t>(d)] = v;
+                    if (v > env.max_vec[static_cast<size_t>(d)]) env.max_vec[static_cast<size_t>(d)] = v;
+                }
+            }
+            entry.envelope_indices.push_back(envelopes.size());
+            envelopes.push_back(std::move(env));
+        }
+        chunks.push_back(std::move(entry));
+    }
+
+    // Channel-wise Quest dot-product upper bound: sum_d max(q_d * min_d, q_d * max_d).
+    static float quest_upper_bound(const float * query, const SubChunkEnvelope & env) {
+        const size_t d_len = env.min_vec.size();
+        float acc = 0.0f;
+        for (size_t d = 0; d < d_len; ++d) {
+            const float q = query[d];
+            const float lo = q * env.min_vec[d];
+            const float hi = q * env.max_vec[d];
+            acc += (lo > hi) ? lo : hi;
+        }
+        return acc;
+    }
+
+    // Multi-term anchor Quest upper-bound scoring per chunk:
+    // score(chunk) = sum_{q in Q} max_{env in chunk} quest_upper_bound(q, env).
+    // Guaranteed >= exact MaxSim(Q, chunk).
+    std::vector<RankedCandidate> score_chunks_quest(
+        const std::vector<std::vector<float>> & query_terms) const {
+        std::vector<RankedCandidate> scored;
+        if (query_terms.empty() || chunks.empty()) return scored;
+        scored.reserve(chunks.size());
+        for (const auto & ch : chunks) {
+            float chunk_ub = 0.0f;
+            for (const auto & q : query_terms) {
+                if (static_cast<int>(q.size()) != emb_dim) continue;
+                float best_sub = -std::numeric_limits<float>::infinity();
+                for (size_t env_i : ch.envelope_indices) {
+                    const float ub = quest_upper_bound(q.data(), envelopes[env_i]);
+                    if (ub > best_sub) best_sub = ub;
+                }
+                if (std::isfinite(best_sub)) chunk_ub += best_sub;
+            }
+            scored.push_back({ch.chunk_idx, chunk_ub});
+        }
+        std::sort(scored.begin(), scored.end(), [](const RankedCandidate & a, const RankedCandidate & b) {
+            if (std::abs(a.score - b.score) > 1.0e-6f) return a.score > b.score;
+            return a.id < b.id;
+        });
+        return scored;
+    }
+
+    // Two-stage Quest upper-bound candidate pruning + exact top-K MaxSim reranking.
+    std::vector<RankedCandidate> rerank_maxsim(
+        const std::vector<std::vector<float>> & query_terms,
+        int top_k,
+        int quest_candidates = 0) const {
+        if (top_k <= 0 || query_terms.empty() || chunks.empty()) return {};
+        const auto quest_ranked = score_chunks_quest(query_terms);
+        const int cand_limit = quest_candidates > 0
+            ? std::min<int>(quest_candidates, static_cast<int>(quest_ranked.size()))
+            : std::min<int>(std::max(top_k * 2, top_k), static_cast<int>(quest_ranked.size()));
+
+        std::vector<RankedCandidate> reranked;
+        reranked.reserve(static_cast<size_t>(cand_limit));
+        for (int c = 0; c < cand_limit; ++c) {
+            const int cid = quest_ranked[static_cast<size_t>(c)].id;
+            const auto it = chunk_id_to_slot.find(cid);
+            if (it == chunk_id_to_slot.end()) continue;
+            const auto & ch = chunks[it->second];
+            float maxsim = 0.0f;
+            for (const auto & q : query_terms) {
+                if (static_cast<int>(q.size()) != emb_dim) continue;
+                float best_tok = -std::numeric_limits<float>::infinity();
+                for (int t = 0; t < ch.token_count; ++t) {
+                    const float * row = ch.token_embs.data() + static_cast<size_t>(t) * static_cast<size_t>(emb_dim);
+                    float dot = 0.0f;
+                    for (int d = 0; d < emb_dim; ++d) dot += q[static_cast<size_t>(d)] * row[d];
+                    if (dot > best_tok) best_tok = dot;
+                }
+                if (std::isfinite(best_tok)) maxsim += best_tok;
+            }
+            reranked.push_back({cid, maxsim});
+        }
+        std::sort(reranked.begin(), reranked.end(), [](const RankedCandidate & a, const RankedCandidate & b) {
+            if (std::abs(a.score - b.score) > 1.0e-6f) return a.score > b.score;
+            return a.id < b.id;
+        });
+        if (static_cast<int>(reranked.size()) > top_k) {
+            reranked.resize(static_cast<size_t>(top_k));
+        }
+        return reranked;
+    }
+
+    // Score each token inside `chunk_idx` by max query-term dot product (+ optional lexical
+    // anchor bonus) and return the O(C) prefix-sum optimal W-token answer span.
+    AnswerSpanSlice slice_chunk_for_query(
+        int chunk_idx,
+        const std::vector<std::vector<float>> & query_terms,
+        int window_len = 20,
+        const std::vector<float> * lexical_bonus = nullptr) const {
+        const auto it = chunk_id_to_slot.find(chunk_idx);
+        if (it == chunk_id_to_slot.end()) return {};
+        const auto & ch = chunks[it->second];
+        std::vector<float> tok_scores(static_cast<size_t>(ch.token_count), 0.0f);
+        for (int t = 0; t < ch.token_count; ++t) {
+            const float * row = ch.token_embs.data() + static_cast<size_t>(t) * static_cast<size_t>(emb_dim);
+            float best = -std::numeric_limits<float>::infinity();
+            for (const auto & q : query_terms) {
+                if (static_cast<int>(q.size()) != emb_dim) continue;
+                float dot = 0.0f;
+                for (int d = 0; d < emb_dim; ++d) dot += q[static_cast<size_t>(d)] * row[d];
+                if (dot > best) best = dot;
+            }
+            float score = std::isfinite(best) ? best : 0.0f;
+            if (lexical_bonus != nullptr && static_cast<size_t>(t) < lexical_bonus->size()) {
+                score += (*lexical_bonus)[static_cast<size_t>(t)];
+            }
+            tok_scores[static_cast<size_t>(t)] = score;
+        }
+        return slice_optimal_answer_span(tok_scores, window_len);
+    }
+
+private:
+    int emb_dim = 0;
+    int sub_size = 16;
+    std::vector<SubChunkEnvelope> envelopes;
+    std::vector<ChunkEntry> chunks;
+    std::unordered_map<int, size_t> chunk_id_to_slot;
+};
+
+// 3-Level Multi-Resolution Context Pyramid (1:1 -> 8:1 -> 64:1).
+// Holds a bounded FIFO ring of K_mid = 4 chunks (256 tokens -> 32 fine 8:1 slots
+// produced via existing summarize(..., 8) with zero retraining) between the live
+// 1:1 window and the 64:1 coarse archive (+28 constant net KV slots).
+class MidTierPyramidBuffer {
+public:
+    struct MidTierChunk {
+        int chunk_id = -1;
+        std::vector<std::vector<float>> fine_slots; // e.g. 8 slots per 64-token chunk
+        std::vector<float> coarse_slot;             // 1 slot (64:1) promoted on eviction
+    };
+
+    explicit MidTierPyramidBuffer(int max_chunks = 4, int fine_ratio = 8)
+        : k_mid(std::max(1, max_chunks)), ratio(std::max(1, fine_ratio)) {}
+
+    void clear() { ring.clear(); }
+
+    int capacity() const { return k_mid; }
+    int fine_compression_ratio() const { return ratio; }
+    int size() const { return static_cast<int>(ring.size()); }
+
+    int total_fine_slots() const {
+        int total = 0;
+        for (const auto & ch : ring) total += static_cast<int>(ch.fine_slots.size());
+        return total;
+    }
+
+    // Net extra KV slots vs placing the same chunks at 64:1 (+28 for K_mid=4, 8:1).
+    int net_extra_kv_slots() const {
+        return total_fine_slots() - size();
+    }
+
+    const MidTierChunk & at(size_t idx) const { return ring[idx]; }
+
+    // Push a newly archived chunk into the 8:1 mid-tier ring.
+    // If full (size == K_mid), evicts the oldest chunk FIFO into `*evicted_out`
+    // for promotion to the 64:1 coarse archive and returns true.
+    bool push_chunk(MidTierChunk entry, MidTierChunk * evicted_out = nullptr) {
+        bool evicted = false;
+        if (static_cast<int>(ring.size()) >= k_mid) {
+            if (evicted_out != nullptr) {
+                *evicted_out = std::move(ring.front());
+            }
+            ring.pop_front();
+            evicted = true;
+        }
+        ring.push_back(std::move(entry));
+        return evicted;
+    }
+
+    // Build a MidTierChunk using any existing `summarize(offset, count)` callable
+    // with zero retraining: calls summarize(..., 8) for each fine slice and
+    // summarize(0, total_tokens) for the 64:1 coarse slot.
+    template <typename SummarizeSliceFn>
+    MidTierChunk build_chunk(int chunk_id, int total_tokens, SummarizeSliceFn && summarize_slice) const {
+        MidTierChunk out;
+        out.chunk_id = chunk_id;
+        if (total_tokens <= 0) return out;
+        const int n_fine = (total_tokens + ratio - 1) / ratio;
+        out.fine_slots.reserve(static_cast<size_t>(n_fine));
+        for (int pos = 0; pos < total_tokens; pos += ratio) {
+            const int len = std::min(ratio, total_tokens - pos);
+            out.fine_slots.push_back(summarize_slice(pos, len));
+        }
+        out.coarse_slot = summarize_slice(0, total_tokens);
+        return out;
+    }
+
+    std::vector<std::vector<float>> flatten_fine_slots() const {
+        std::vector<std::vector<float>> flat;
+        flat.reserve(static_cast<size_t>(total_fine_slots()));
+        for (const auto & ch : ring) {
+            for (const auto & slot : ch.fine_slots) {
+                flat.push_back(slot);
+            }
+        }
+        return flat;
+    }
+
+private:
+    int k_mid = 4;
+    int ratio = 8;
+    std::deque<MidTierChunk> ring;
+};
+
+// Online single-pass Welford variance across `count` token embeddings of width `dim`.
+// Returns mean per-dimension sample variance.
+static float welford_chunk_variance(const float * token_embs, int count, int dim) {
+    if (token_embs == nullptr || count <= 1 || dim <= 0) return 0.0f;
+    std::vector<double> mean(static_cast<size_t>(dim), 0.0);
+    std::vector<double> m2(static_cast<size_t>(dim), 0.0);
+    for (int i = 0; i < count; ++i) {
+        const float * row = token_embs + static_cast<size_t>(i) * static_cast<size_t>(dim);
+        const double inv_n = 1.0 / static_cast<double>(i + 1);
+        for (int d = 0; d < dim; ++d) {
+            const double x = static_cast<double>(row[d]);
+            const double delta = x - mean[static_cast<size_t>(d)];
+            mean[static_cast<size_t>(d)] += delta * inv_n;
+            const double delta2 = x - mean[static_cast<size_t>(d)];
+            m2[static_cast<size_t>(d)] += delta * delta2;
+        }
+    }
+    double var_sum = 0.0;
+    const double denom = static_cast<double>(count - 1);
+    for (int d = 0; d < dim; ++d) {
+        var_sum += m2[static_cast<size_t>(d)] / denom;
+    }
+    return static_cast<float>(var_sum / static_cast<double>(dim));
+}
+
+// Iso-budget adaptive sub-chunk slot allocator assigning {1, 2, 4} slots per chunk
+// by online Welford embedding variance + lexical anchor density under a global average
+// budget `avg_slots_per_chunk` (default 1.5, valid in [1.0, 4.0]).
+static std::vector<int> adaptive_slot_budget(
+    const std::vector<float> & chunk_variances,
+    const std::vector<float> & lexical_anchor_densities,
+    float avg_slots_per_chunk = 1.5f,
+    float variance_weight = 0.6f,
+    float anchor_weight = 0.4f) {
+    const size_t m = chunk_variances.size();
+    std::vector<int> slots(m, 1);
+    if (m == 0) return slots;
+
+    const float clamped_avg = std::clamp(avg_slots_per_chunk, 1.0f, 4.0f);
+    int remaining = std::max(0, static_cast<int>(std::floor(static_cast<double>(m) * clamped_avg + 1.0e-6)) -
+                                    static_cast<int>(m));
+    if (remaining <= 0) return slots;
+
+    auto normalize_vec = [](const std::vector<float> & v) {
+        std::vector<float> out(v.size(), 0.0f);
+        if (v.empty()) return out;
+        float lo = v[0], hi = v[0];
+        for (float x : v) {
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+        const float span = hi - lo;
+        if (span > 1.0e-9f) {
+            for (size_t i = 0; i < v.size(); ++i) out[i] = (v[i] - lo) / span;
+        } else if (hi > 0.0f) {
+            std::fill(out.begin(), out.end(), 1.0f);
+        }
+        return out;
+    };
+
+    const auto norm_var = normalize_vec(chunk_variances);
+    std::vector<float> anchors(m, 0.0f);
+    for (size_t i = 0; i < m && i < lexical_anchor_densities.size(); ++i) {
+        anchors[i] = std::max(0.0f, lexical_anchor_densities[i]);
+    }
+    const auto norm_anc = normalize_vec(anchors);
+
+    std::vector<float> complexity(m, 0.0f);
+    for (size_t i = 0; i < m; ++i) {
+        complexity[i] = variance_weight * norm_var[i] + anchor_weight * norm_anc[i];
+    }
+
+    // Greedy marginal-distortion-reduction water-filling over {1 -> 2 (cost 1), 2 -> 4 (cost 2)}.
+    // Under a 1/s distortion model, 1->2 saves 0.5*c per slot, while 2->4 saves 0.125*c per slot.
+    while (remaining > 0) {
+        size_t best_idx = m;
+        float best_gain_per_slot = -1.0f;
+        int best_cost = 0;
+        for (size_t i = 0; i < m; ++i) {
+            if (slots[i] == 1 && remaining >= 1) {
+                const float gain_per_slot = 0.5f * complexity[i];
+                if (gain_per_slot > best_gain_per_slot) {
+                    best_gain_per_slot = gain_per_slot;
+                    best_idx = i;
+                    best_cost = 1;
+                }
+            } else if (slots[i] == 2 && remaining >= 2) {
+                const float gain_per_slot = 0.125f * complexity[i];
+                if (gain_per_slot > best_gain_per_slot) {
+                    best_gain_per_slot = gain_per_slot;
+                    best_idx = i;
+                    best_cost = 2;
+                }
+            }
+        }
+        if (best_idx == m || best_cost == 0 || best_gain_per_slot <= 0.0f) break;
+        slots[best_idx] += best_cost;
+        remaining -= best_cost;
+    }
+    return slots;
+}
+
+struct QueryRoutingResult {
+    std::vector<float> routed_latent;
+    std::vector<float> attention_weights;
+    int top_chunk_idx = -1;
+};
+
+// Opt-in zero-train attention-weighted routing over cached chunk latents Z
+// modulated by active turn query embedding q_turn.
+static QueryRoutingResult route_coarse_latents_by_query(
+    const std::vector<std::vector<float>> & chunk_latents,
+    const std::vector<float> & query_emb,
+    float temperature = 0.0f,
+    float residual_mix = 0.15f) {
+    QueryRoutingResult res;
+    const size_t m = chunk_latents.size();
+    const size_t d = query_emb.size();
+    if (m == 0 || d == 0) return res;
+
+    const float tau = temperature > 0.0f ? temperature : 0.25f;
+    const float mix = std::clamp(residual_mix, 0.0f, 1.0f);
+
+    double q_norm2 = 0.0;
+    for (size_t j = 0; j < d; ++j) q_norm2 += static_cast<double>(query_emb[j]) * query_emb[j];
+    const double q_norm = std::sqrt(std::max(q_norm2, 1.0e-12));
+
+    std::vector<double> logits(m, 0.0);
+    double max_logit = -std::numeric_limits<double>::infinity();
+    int best_idx = 0;
+    for (size_t i = 0; i < m; ++i) {
+        const auto & z = chunk_latents[i];
+        if (z.size() != d) continue;
+        double dot = 0.0, z_norm2 = 0.0;
+        for (size_t j = 0; j < d; ++j) {
+            dot += static_cast<double>(z[j]) * query_emb[j];
+            z_norm2 += static_cast<double>(z[j]) * z[j];
+        }
+        const double z_norm = std::sqrt(std::max(z_norm2, 1.0e-12));
+        const double cos_sim = dot / (q_norm * z_norm);
+        logits[i] = cos_sim / static_cast<double>(tau);
+        if (logits[i] > max_logit) {
+            max_logit = logits[i];
+            best_idx = static_cast<int>(i);
+        }
+    }
+
+    res.attention_weights.assign(m, 0.0f);
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < m; ++i) {
+        const double e = std::exp(logits[i] - max_logit);
+        res.attention_weights[i] = static_cast<float>(e);
+        sum_exp += e;
+    }
+    const double inv_sum = 1.0 / std::max(sum_exp, 1.0e-12);
+    for (size_t i = 0; i < m; ++i) {
+        res.attention_weights[i] = static_cast<float>(static_cast<double>(res.attention_weights[i]) * inv_sum);
+    }
+
+    res.routed_latent.assign(d, 0.0f);
+    const float inv_m = 1.0f / static_cast<float>(m);
+    for (size_t i = 0; i < m; ++i) {
+        const auto & z = chunk_latents[i];
+        if (z.size() != d) continue;
+        const float w = (1.0f - mix) * res.attention_weights[i] + mix * inv_m;
+        for (size_t j = 0; j < d; ++j) {
+            res.routed_latent[j] += w * z[j];
+        }
+    }
+    res.top_chunk_idx = best_idx;
+    return res;
+}
+
+#ifndef PHOTON_R12_PRIMITIVES_ONLY
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -607,7 +1165,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false, bool enable_mid_tier_pyramid = false,
+                    bool enable_query_routing = false) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -632,8 +1191,10 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
+    const int mid_tier_bound = enable_mid_tier_pyramid ? 32 : 0;
     const int bound = std::max(legacy_bound, chunk + rolling_tail + hierarchy.prefix +
-                                          instruction_budget + 16 + 4 * hierarchy.retrieval_tokens);
+                                          instruction_budget + 16 + 4 * hierarchy.retrieval_tokens) +
+                      mid_tier_bound;
     const bool use_mtp = hierarchy.has_mtp() && !teacher && (sampler == nullptr || sampling.temperature > 0.0f);
     Session local(model, bound, threads, use_mtp,
                   use_mtp ? static_cast<uint32_t>(hierarchy.mtp_steps + 1) : 1,
@@ -654,6 +1215,34 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
     int cached_tools_len = 0;
+    MidTierPyramidBuffer mid_tier_pyramid(4, 8);
+    std::vector<std::vector<float>> cached_coarse_latents;
+    SubChunkQuestIndex subchunk_quest(weights.width, 16);
+    int quest_chunks_indexed = 0;
+    const auto index_chunk_for_quest = [&](const llama_token * chunk_tokens, int token_start, int count) {
+        if (!enable_query_routing || count <= 0) return;
+        std::vector<float> flat_embs(static_cast<size_t>(count) * static_cast<size_t>(weights.width));
+        for (int t = 0; t < count; ++t) {
+            weights.normalized_embedding_into(
+                chunk_tokens[t], flat_embs.data() + static_cast<size_t>(t) * static_cast<size_t>(weights.width));
+        }
+        subchunk_quest.add_chunk(quest_chunks_indexed++, token_start, flat_embs.data(), count);
+    };
+    const auto build_turn_query_emb = [&]() -> std::vector<float> {
+        const int q_start = std::max(0, length - std::min(length, 32));
+        std::vector<float> q_emb(static_cast<size_t>(weights.width), 0.0f);
+        if (q_start >= length) return q_emb;
+        std::vector<float> row(static_cast<size_t>(weights.width));
+        const float inv_n = 1.0f / static_cast<float>(length - q_start);
+        for (int t = q_start; t < length; ++t) {
+            weights.normalized_embedding_into(prompt[t], row.data());
+            for (int d = 0; d < weights.width; ++d) {
+                q_emb[static_cast<size_t>(d)] += row[static_cast<size_t>(d)] * inv_n;
+            }
+        }
+        return q_emb;
+    };
+    const std::vector<float> turn_query_emb = enable_query_routing ? build_turn_query_emb() : std::vector<float>{};
     const auto apply_parent = [&](bool rollover) {
         // Preserve static tools KV prefix across chunk rollovers instead of wiping & re-prefilling.
         if (rollover && cached_tools_len > 0 && local.discard_after(cached_tools_len)) {
@@ -670,7 +1259,16 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const bool has_header = hdr_stop > user_hdr_begin;
         bool moved_header = false;
         if (use_latent_prefix) {
-            const auto prefix_latents = hierarchy.condition(coarse.hidden());
+            std::vector<float> parent_state = coarse.hidden();
+            if (enable_query_routing && !cached_coarse_latents.empty() && !turn_query_emb.empty()) {
+                const auto routed = route_coarse_latents_by_query(cached_coarse_latents, turn_query_emb);
+                if (routed.routed_latent.size() == parent_state.size()) {
+                    for (size_t j = 0; j < parent_state.size(); ++j) {
+                        parent_state[j] = 0.7f * parent_state[j] + 0.3f * routed.routed_latent[j];
+                    }
+                }
+            }
+            const auto prefix_latents = hierarchy.condition(std::move(parent_state));
             const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
                 [](const std::vector<float> & row) {
                     return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
@@ -691,6 +1289,12 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     }
                 }
                 local.prefill_latents(prefix_latents, true, use_mtp);
+                if (enable_mid_tier_pyramid && mid_tier_pyramid.size() > 0) {
+                    const auto mid_slots = mid_tier_pyramid.flatten_fine_slots();
+                    if (!mid_slots.empty()) {
+                        local.prefill_latents(mid_slots, true, use_mtp);
+                    }
+                }
                 if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, prefix_latents.size());
             }
         }
@@ -717,12 +1321,34 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     constexpr int prefill_batch = 128;
     for (int offset = 0, i = 0; offset < archive; ++i) {
         const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
+        index_chunk_for_quest(prompt.data() + offset, offset, count);
+        if (enable_mid_tier_pyramid) {
+            auto mid_entry = mid_tier_pyramid.build_chunk(i, count, [&](int slice_off, int slice_len) {
+                return hierarchy.summarize(weights, prompt.data() + offset + slice_off, slice_len);
+            });
+            MidTierPyramidBuffer::MidTierChunk evicted;
+            if (mid_tier_pyramid.push_chunk(std::move(mid_entry), &evicted)) {
+                if (enable_query_routing) cached_coarse_latents.push_back(evicted.coarse_slot);
+                latents.push_back(std::move(evicted.coarse_slot));
+            }
+        } else {
+            auto summary = hierarchy.summarize(weights, prompt.data() + offset, count);
+            if (enable_query_routing) cached_coarse_latents.push_back(summary);
+            latents.push_back(std::move(summary));
+        }
         offset += count;
         if (i + 1 == complete || latents.size() == prefill_batch) {
-            coarse.prefill_latents(latents, i + 1 == complete);
-            latents.clear();
+            if (!latents.empty()) {
+                coarse.prefill_latents(latents, i + 1 == complete);
+                latents.clear();
+            }
         }
+    }
+    if (enable_mid_tier_pyramid && coarse.position == 0 && mid_tier_pyramid.size() > 0) {
+        // Seed coarse session with the newest mid-tier coarse slot so coarse.hidden() is valid.
+        const auto & newest = mid_tier_pyramid.at(static_cast<size_t>(mid_tier_pyramid.size() - 1));
+        if (enable_query_routing) cached_coarse_latents.push_back(newest.coarse_slot);
+        coarse.step(newest.coarse_slot);
     }
     if (complete > 0) {
         apply_parent(false);
@@ -777,7 +1403,23 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                recall.refresh_on_rollover(current.data(), consumed);
+                index_chunk_for_quest(current.data(), archived, consumed);
+                if (enable_mid_tier_pyramid) {
+                    auto mid_entry = mid_tier_pyramid.build_chunk(complete + quest_chunks_indexed, consumed,
+                        [&](int slice_off, int slice_len) {
+                            return hierarchy.summarize(weights, current.data() + slice_off, slice_len);
+                        });
+                    MidTierPyramidBuffer::MidTierChunk evicted;
+                    if (mid_tier_pyramid.push_chunk(std::move(mid_entry), &evicted)) {
+                        if (enable_query_routing) cached_coarse_latents.push_back(evicted.coarse_slot);
+                        coarse.step(evicted.coarse_slot);
+                    }
+                } else {
+                    auto summary = hierarchy.summarize(weights, current.data(), consumed);
+                    if (enable_query_routing) cached_coarse_latents.push_back(summary);
+                    coarse.step(summary);
+                }
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 apply_parent(true);
@@ -823,7 +1465,23 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                recall.refresh_on_rollover(current.data(), consumed);
+                index_chunk_for_quest(current.data(), archived, consumed);
+                if (enable_mid_tier_pyramid) {
+                    auto mid_entry = mid_tier_pyramid.build_chunk(complete + quest_chunks_indexed, consumed,
+                        [&](int slice_off, int slice_len) {
+                            return hierarchy.summarize(weights, current.data() + slice_off, slice_len);
+                        });
+                    MidTierPyramidBuffer::MidTierChunk evicted;
+                    if (mid_tier_pyramid.push_chunk(std::move(mid_entry), &evicted)) {
+                        if (enable_query_routing) cached_coarse_latents.push_back(evicted.coarse_slot);
+                        coarse.step(evicted.coarse_slot);
+                    }
+                } else {
+                    auto summary = hierarchy.summarize(weights, current.data(), consumed);
+                    if (enable_query_routing) cached_coarse_latents.push_back(summary);
+                    coarse.step(summary);
+                }
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
@@ -990,3 +1648,4 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     }
     return result;
 }
+#endif // PHOTON_R12_PRIMITIVES_ONLY
