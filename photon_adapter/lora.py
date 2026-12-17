@@ -5,12 +5,24 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def compute_lora_scale(alpha: float, rank: int) -> float:
+    """Pre-compute LoRA scaling factor ``alpha / rank``."""
+    if rank < 1:
+        raise ValueError("LoRA rank must be >= 1")
+    return float(alpha) / float(rank)
+
+
 @dataclass
 class LoRAConfig:
     rank: int = 8
     alpha: float = 16.0
     target_modules: tuple[str, ...] = ("q_proj", "v_proj", "k_proj", "o_proj")
     dropout: float = 0.0
+    merge_weights_for_eval: bool = True
+
+    @property
+    def scale(self) -> float:
+        return compute_lora_scale(self.alpha, self.rank)
 
 
 def describe_phase3(config: LoRAConfig | None = None) -> dict:
@@ -23,8 +35,10 @@ def describe_phase3(config: LoRAConfig | None = None) -> dict:
         "status": "stub",
         "rank": config.rank,
         "alpha": config.alpha,
+        "scale": config.scale,
         "target_modules": list(config.target_modules),
         "dropout": config.dropout,
+        "merge_weights_for_eval": config.merge_weights_for_eval,
         "storage": "separate LoRA file; GGUF backbone remains byte-identical",
         "note": "Enable only if Phase 2 encoder-only training is insufficient.",
     }

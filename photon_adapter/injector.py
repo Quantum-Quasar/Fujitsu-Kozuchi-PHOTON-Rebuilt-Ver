@@ -35,19 +35,93 @@ if nn is not None:
             super().__init__()
             self.width = width
             self.soft_tokens = soft_tokens
+            self._pos_cache: dict[tuple, "torch.Tensor"] = {}
+            self._mask_cache: dict[tuple, "torch.Tensor"] = {}
+
+        def _ensure_pos_buffer(
+            self,
+            total_len: int,
+            *,
+            device=None,
+            dtype=None,
+        ) -> "torch.Tensor":
+            target_dtype = torch.long if dtype is None else dtype
+            key = (device, target_dtype)
+            buf = self._pos_cache.get(key)
+            if buf is None or buf.shape[0] < total_len:
+                buf = torch.arange(total_len, device=device, dtype=target_dtype)
+                self._pos_cache[key] = buf
+            return buf
+
+        def position_ids(
+            self,
+            live_len: int,
+            *,
+            batch_size: int = 1,
+            device=None,
+            dtype=None,
+        ) -> "torch.Tensor":
+            """Return zero-copy cached position IDs for ``[soft_tokens || live_len]``."""
+            total_len = self.soft_tokens + live_len
+            buf = self._ensure_pos_buffer(total_len, device=device, dtype=dtype)
+            return buf[:total_len].unsqueeze(0).expand(batch_size, total_len)
+
+        def slot_indices(
+            self,
+            live_len: int,
+            *,
+            device=None,
+        ) -> tuple["torch.Tensor", "torch.Tensor"]:
+            """Return cached ``(soft_indices, live_indices)`` slices without reallocating."""
+            total_len = self.soft_tokens + live_len
+            buf = self._ensure_pos_buffer(total_len, device=device, dtype=torch.long)
+            return buf[: self.soft_tokens], buf[self.soft_tokens : total_len]
+
+        def attention_mask(
+            self,
+            live_mask: "torch.Tensor",
+        ) -> "torch.Tensor":
+            """Prepend cached soft-token ones mask to ``live_mask`` with minimal allocation."""
+            batch = live_mask.shape[0]
+            key = (live_mask.device, live_mask.dtype)
+            ones = self._mask_cache.get(key)
+            if ones is None or ones.shape[1] != self.soft_tokens:
+                ones = torch.ones(
+                    (1, self.soft_tokens),
+                    dtype=live_mask.dtype,
+                    device=live_mask.device,
+                )
+                self._mask_cache[key] = ones
+            soft_mask = ones.expand(batch, self.soft_tokens)
+            return torch.cat((soft_mask, live_mask), dim=-1)
 
         def forward(
-            self, soft: "torch.Tensor", live_embeds: "torch.Tensor"
+            self,
+            soft: "torch.Tensor",
+            live_embeds: "torch.Tensor",
+            *,
+            out: "torch.Tensor | None" = None,
         ) -> "torch.Tensor":
             if soft.shape[-1] != self.width or soft.shape[-2] != self.soft_tokens:
                 raise ValueError("soft prompt shape mismatch")
-            return torch.cat((soft.to(dtype=live_embeds.dtype), live_embeds), dim=-2)
+            if soft.dtype != live_embeds.dtype or soft.device != live_embeds.device:
+                soft = soft.to(device=live_embeds.device, dtype=live_embeds.dtype)
+            if live_embeds.shape[-2] == 0:
+                if out is not None:
+                    out.copy_(soft)
+                    return out
+                return soft
+            if out is not None:
+                return torch.cat((soft, live_embeds), dim=-2, out=out)
+            return torch.cat((soft, live_embeds), dim=-2)
 
         def export_prefix_tensors(self, soft: "torch.Tensor") -> dict:
             """Map a single soft prompt batch row into sidecar-like prefix tensors."""
-            row = soft[0].detach().float().cpu()
+            row = soft[0].detach()
+            if row.dtype != torch.float32 or row.device.type != "cpu":
+                row = row.to(device="cpu", dtype=torch.float32)
             return {
-                "soft_prompt": row.numpy(),
+                "soft_prompt": row.contiguous().numpy(),
                 "prefix_tokens": self.soft_tokens,
             }
 
@@ -72,6 +146,8 @@ if nn is not None:
         def forward(
             self, soft: "torch.Tensor", live_embeds: "torch.Tensor"
         ) -> "torch.Tensor":
+            if soft.dtype != live_embeds.dtype or soft.device != live_embeds.device:
+                soft = soft.to(device=live_embeds.device, dtype=live_embeds.dtype)
             # Queries from the live prompt attend to compressed memories.
             mixed, _ = self.attn(live_embeds, soft, soft, need_weights=False)
             return self.out_norm(live_embeds + mixed)
@@ -97,7 +173,15 @@ if nn is not None:
             else:
                 raise ValueError(f"unknown injector kind: {kind}")
 
-        def forward(self, soft: "torch.Tensor", live_embeds: "torch.Tensor") -> "torch.Tensor":
+        def forward(
+            self,
+            soft: "torch.Tensor",
+            live_embeds: "torch.Tensor",
+            *,
+            out: "torch.Tensor | None" = None,
+        ) -> "torch.Tensor":
+            if out is not None and isinstance(self.impl, SoftPromptInjector):
+                return self.impl(soft, live_embeds, out=out)
             return self.impl(soft, live_embeds)
 
 else:  # pragma: no cover

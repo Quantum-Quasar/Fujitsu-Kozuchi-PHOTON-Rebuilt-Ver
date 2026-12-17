@@ -11,6 +11,8 @@ except ImportError as error:  # pragma: no cover
 else:
     _IMPORT_ERROR = None
 
+from photon_adapter.lora import compute_lora_scale
+
 
 def _require_torch():
     if _IMPORT_ERROR is not None:
@@ -20,7 +22,7 @@ def _require_torch():
 if nn is not None:
 
     class LoRALinear(nn.Module):
-        """Frozen base Linear + low-rank residual."""
+        """Frozen base Linear + low-rank residual with zero-overhead merge/unmerge."""
 
         def __init__(self, base: nn.Linear, rank: int = 8, alpha: float = 16.0):
             _require_torch()
@@ -33,24 +35,84 @@ if nn is not None:
             in_features = base.in_features
             out_features = base.out_features
             self.rank = rank
-            self.scaling = alpha / rank
+            self.alpha = float(alpha)
+            self.scale = compute_lora_scale(alpha, rank)
+            self.scaling = self.scale  # backward-compatible alias
             self.lora_A = nn.Parameter(torch.zeros(rank, in_features))
             self.lora_B = nn.Parameter(torch.zeros(out_features, rank))
             nn.init.kaiming_uniform_(self.lora_A, a=5 ** 0.5)
             nn.init.zeros_(self.lora_B)
             self.enabled = True
+            self.merged = False
+
+        def _delta_weight(self) -> "torch.Tensor":
+            base_w = self.base.weight
+            a = self.lora_A
+            b = self.lora_B
+            delta = torch.matmul(b.float(), a.float())
+            if self.scale != 1.0:
+                delta = delta * self.scale
+            return delta.to(device=base_w.device, dtype=base_w.dtype)
+
+        def merge_weights(self) -> bool:
+            """Fold ``scale * (B @ A)`` into ``base.weight`` for zero-overhead inference.
+
+            Idempotent: returns True if weights were merged, False if already merged.
+            """
+            if self.merged:
+                return False
+            with torch.no_grad():
+                self.base.weight.data.add_(self._delta_weight())
+            self.merged = True
+            return True
+
+        def unmerge_weights(self) -> bool:
+            """Restore frozen ``base.weight`` by subtracting ``scale * (B @ A)``.
+
+            Idempotent: returns True if weights were unmerged, False if not merged.
+            """
+            if not self.merged:
+                return False
+            with torch.no_grad():
+                self.base.weight.data.sub_(self._delta_weight())
+            self.merged = False
+            return True
+
+        def train(self, mode: bool = True):
+            if mode and self.merged:
+                self.unmerge_weights()
+            return super().train(mode)
+
+        def _lora_delta(self, x: "torch.Tensor") -> "torch.Tensor":
+            a = self.lora_A
+            b = self.lora_B
+            if a.dtype != x.dtype or a.device != x.device:
+                a = a.to(device=x.device, dtype=x.dtype)
+            if b.dtype != x.dtype or b.device != x.device:
+                b = b.to(device=x.device, dtype=x.dtype)
+            # Fuse scaling into the [..., r] low-rank activation rather than [..., D_out].
+            low_rank = torch.matmul(x, a.transpose(0, 1))
+            if self.scale != 1.0:
+                low_rank = low_rank * self.scale
+            return torch.matmul(low_rank, b.transpose(0, 1))
 
         def forward(self, x: "torch.Tensor") -> "torch.Tensor":
             result = self.base(x)
+            if self.merged:
+                if not self.enabled:
+                    return result - self._lora_delta(x)
+                return result
             if self.enabled:
-                a = self.lora_A.to(dtype=x.dtype)
-                b = self.lora_B.to(dtype=x.dtype)
-                result = result + (x @ a.transpose(0, 1) @ b.transpose(0, 1)) * self.scaling
+                result = result + self._lora_delta(x)
             return result
 
 
-    def inject_lora_attention(model: nn.Module, rank: int = 8, alpha: float = 16.0,
-                              target_modules: tuple[str, ...] = ("q_proj", "v_proj")) -> list[LoRALinear]:
+    def inject_lora_attention(
+        model: nn.Module,
+        rank: int = 8,
+        alpha: float = 16.0,
+        target_modules: tuple[str, ...] = ("q_proj", "v_proj"),
+    ) -> list[LoRALinear]:
         """Replace attention projections with LoRALinear. Returns trainable LoRA modules."""
         _require_torch()
         created: list[LoRALinear] = []
@@ -78,6 +140,16 @@ if nn is not None:
         for module in lora_modules:
             module.enabled = enabled
 
+
+    def merge_lora_modules(lora_modules: list[LoRALinear]) -> int:
+        """Merge all unmerged LoRALinear wrappers in-place; returns number merged."""
+        return sum(1 for module in lora_modules if module.merge_weights())
+
+
+    def unmerge_lora_modules(lora_modules: list[LoRALinear]) -> int:
+        """Unmerge all merged LoRALinear wrappers in-place; returns number unmerged."""
+        return sum(1 for module in lora_modules if module.unmerge_weights())
+
 else:  # pragma: no cover
 
     class LoRALinear:  # type: ignore[no-redef]
@@ -88,4 +160,10 @@ else:  # pragma: no cover
         _require_torch()
 
     def set_lora_enabled(*args, **kwargs):
+        _require_torch()
+
+    def merge_lora_modules(*args, **kwargs):
+        _require_torch()
+
+    def unmerge_lora_modules(*args, **kwargs):
         _require_torch()
