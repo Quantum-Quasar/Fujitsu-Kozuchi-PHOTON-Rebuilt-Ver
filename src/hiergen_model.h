@@ -108,6 +108,7 @@ public:
         const auto any_nz = [](const std::vector<float> & v) {
             return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
         };
+        has_chunk_mlp = any_nz(chunk_down) && any_nz(chunk_up);
         learned_converter = any_nz(chunk_down) || any_nz(chunk_up) ||
                             any_nz(converter_down) || any_nz(converter_up) || any_nz(converter_bias);
     }
@@ -116,51 +117,82 @@ public:
         require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
         const int pad = chunk - count;
         const int group_size = chunk / groups;
-        std::vector<float> pooled(static_cast<size_t>(groups) * width, 0.0f);
-        std::vector<float> flat_rows(static_cast<size_t>(count) * width);
-        for (int i = 0; i < count; ++i) {
-            float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-            weights.normalized_embedding_into(tokens[i], row);
-            float * group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
-            for (int j = 0; j < width; ++j) {
-                group[j] += row[j] / group_size;
-            }
-        }
         const bool has_salience = !salience.empty();
         const int heads = has_salience ? salience_heads : 1;
         const int slice = width / heads;
-        std::vector<float> logits(count), mean(width, 0.0f);
+        const float inv_salience_scale = 1.0f / salience_scale;
+        // Single-pass L1d-resident streaming accumulation (no count * width flat_rows allocation).
+        std::vector<float> row(static_cast<size_t>(width));
+        std::vector<float> mean(static_cast<size_t>(width), 0.0f);
+        std::vector<float> pooled;
+        if (has_chunk_mlp) {
+            pooled.assign(static_cast<size_t>(groups) * width, 0.0f);
+        }
+        std::array<float, 8> head_max{};
+        std::array<float, 8> head_sum{};
         for (int h = 0; h < heads; ++h) {
-            const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
-            float maximum = -std::numeric_limits<float>::infinity();
-            for (int i = 0; i < count; ++i) {
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-                const float dot = sal ? std::inner_product(sal, sal + width, row, 0.0f) : 0.0f;
-                logits[i] = log_chunk_weights[pad + i] + dot / salience_scale;
-                maximum = std::max(maximum, logits[i]);
-            }
-            float sum = 0.0f;
-            for (int i = 0; i < count; ++i) {
-                const float weight = std::exp(logits[i] - maximum);
-                sum += weight;
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-                for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                    mean[j] += row[j] * weight;
+            head_max[static_cast<size_t>(h)] = -std::numeric_limits<float>::infinity();
+            head_sum[static_cast<size_t>(h)] = 0.0f;
+        }
+        for (int i = 0; i < count; ++i) {
+            weights.normalized_embedding_into(tokens[i], row.data());
+            if (has_chunk_mlp) {
+                float * group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
+                for (int j = 0; j < width; ++j) {
+                    group[j] += row[static_cast<size_t>(j)];
                 }
             }
-            for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                mean[j] /= sum;
+            const float base_logit = log_chunk_weights[static_cast<size_t>(pad + i)];
+            for (int h = 0; h < heads; ++h) {
+                const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
+                const float logit = base_logit +
+                    (sal ? dot_f32(sal, row.data(), static_cast<size_t>(width)) * inv_salience_scale : 0.0f);
+                const size_t hs = static_cast<size_t>(h);
+                const int j0 = h * slice;
+                const int j1 = j0 + slice;
+                float weight = 1.0f;
+                if (logit > head_max[hs]) {
+                    const float rescale = head_sum[hs] > 0.0f ? std::exp(head_max[hs] - logit) : 0.0f;
+                    if (rescale != 0.0f) {
+                        for (int j = j0; j < j1; ++j) {
+                            mean[static_cast<size_t>(j)] *= rescale;
+                        }
+                    }
+                    head_sum[hs] = head_sum[hs] * rescale + 1.0f;
+                    head_max[hs] = logit;
+                } else {
+                    weight = std::exp(logit - head_max[hs]);
+                    head_sum[hs] += weight;
+                }
+                for (int j = j0; j < j1; ++j) {
+                    mean[static_cast<size_t>(j)] += row[static_cast<size_t>(j)] * weight;
+                }
             }
         }
-        auto hidden = multiply(chunk_down, pooled);
-        if (nonlinear_mlp) {
-            for (float & v : hidden) {
-                v = silu(v);
+        for (int h = 0; h < heads; ++h) {
+            const float inv_sum = 1.0f / head_sum[static_cast<size_t>(h)];
+            const int j0 = h * slice;
+            const int j1 = j0 + slice;
+            for (int j = j0; j < j1; ++j) {
+                mean[static_cast<size_t>(j)] *= inv_sum;
             }
         }
-        const auto delta = multiply(chunk_up, hidden);
-        for (int i = 0; i < width; ++i) {
-            mean[i] += delta[i];
+        // Zero-weight fast-path: skip chunk MLP entirely when chunk_down or chunk_up is all zeros.
+        if (has_chunk_mlp) {
+            const float inv_group = 1.0f / static_cast<float>(group_size);
+            for (float & v : pooled) {
+                v *= inv_group;
+            }
+            auto hidden = multiply(chunk_down, pooled);
+            if (nonlinear_mlp) {
+                for (float & v : hidden) {
+                    v = silu(v);
+                }
+            }
+            const auto delta = multiply(chunk_up, hidden);
+            for (int i = 0; i < width; ++i) {
+                mean[static_cast<size_t>(i)] += delta[static_cast<size_t>(i)];
+            }
         }
         return normalize(std::move(mean), scale);
     }
@@ -192,29 +224,47 @@ public:
         return mtp_steps > 0;
     }
 
-    std::vector<float> predict_mtp(const std::vector<float> & hidden,
-                                   const std::vector<float> & token_emb,
-                                   int steps) const {
-        require(steps > 0 && steps <= mtp_steps, "invalid MTP draft step count");
+    struct MtpLatent {
+        float hidden_rms = 1.0f;
+        std::vector<float> latent;
+    };
+
+    MtpLatent predict_mtp_latent(const std::vector<float> & hidden,
+                                 const std::vector<float> & token_emb) const {
+        require(mtp_steps > 0, "MTP weights are not present");
         require(static_cast<int>(hidden.size()) == width &&
                     static_cast<int>(token_emb.size()) == width,
                 "invalid MTP input state width");
         const float hidden_rms = std::max(rms(hidden), 1.0e-6f);
         const float emb_rms = std::max(rms(token_emb), 1.0e-6f);
+        const float inv_hidden = 1.0f / hidden_rms;
+        const float inv_emb = 1.0f / emb_rms;
         std::vector<float> input(static_cast<size_t>(2) * width);
         for (int i = 0; i < width; ++i) {
-            input[i] = hidden[i] / hidden_rms;
-            input[width + i] = token_emb[i] / emb_rms;
+            input[static_cast<size_t>(i)] = hidden[static_cast<size_t>(i)] * inv_hidden;
+            input[static_cast<size_t>(width + i)] = token_emb[static_cast<size_t>(i)] * inv_emb;
         }
         auto latent = multiply(mtp_down, input);
         for (float & value : latent) {
             value = silu(value);
         }
+        return {hidden_rms, std::move(latent)};
+    }
+
+    const std::vector<float> & mtp_up_weights() const {
+        return mtp_up;
+    }
+
+    std::vector<float> predict_mtp(const std::vector<float> & hidden,
+                                   const std::vector<float> & token_emb,
+                                   int steps) const {
+        require(steps > 0 && steps <= mtp_steps, "invalid MTP draft step count");
+        const auto pred = predict_mtp_latent(hidden, token_emb);
         std::vector<float> states(static_cast<size_t>(steps) * width);
+        const size_t r = static_cast<size_t>(mtp_rank);
         for (int row = 0; row < steps * width; ++row) {
-            states[row] = hidden_rms * std::inner_product(
-                latent.begin(), latent.end(),
-                mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
+            states[static_cast<size_t>(row)] = pred.hidden_rms * dot_f32(
+                pred.latent.data(), mtp_up.data() + static_cast<size_t>(row) * r, r);
         }
         return states;
     }
@@ -235,9 +285,10 @@ private:
     }
 
     static std::vector<float> multiply(const std::vector<float> & matrix, const std::vector<float> & input) {
-        std::vector<float> output(matrix.size() / input.size());
+        const size_t cols = input.size();
+        std::vector<float> output(matrix.size() / cols);
         for (size_t i = 0; i < output.size(); ++i) {
-            output[i] = std::inner_product(input.begin(), input.end(), matrix.begin() + i * input.size(), 0.0f);
+            output[i] = dot_f32(input.data(), matrix.data() + i * cols, cols);
         }
         return output;
     }
@@ -257,6 +308,7 @@ private:
     bool nonlinear_mlp = false;
     float scale = 0.0f;
     float salience_scale = 1.0f;
+    bool has_chunk_mlp = false;
     bool learned_converter = false;
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
@@ -501,67 +553,147 @@ static PhotonTurnState photon_turn_state(const llama_vocab * vocab, const std::v
     return result;
 }
 
-static std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature, float top_p) {
-    require(!logits.empty() && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f,
+struct SparseProbs {
+    std::vector<std::pair<llama_token, double>> entries;
+
+    double prob(llama_token tok) const {
+        for (const auto & kv : entries) {
+            if (kv.first == tok) {
+                return kv.second;
+            }
+        }
+        return 0.0;
+    }
+};
+
+// Zero-sort logit-threshold Min-p + O(V) weighted quickselect Top-p returning a sparse distribution.
+// Avoids exp() on tokens strictly below z_max + T * ln(min_p) and avoids O(V log V) full sort.
+static SparseProbs softmax_top_p_sparse(const std::vector<float> & logits, float temperature,
+                                        float top_p, float min_p = 0.0f) {
+    require(!logits.empty() && temperature > 0.0f && top_p > 0.0f && top_p <= 1.0f &&
+                min_p >= 0.0f && min_p <= 1.0f,
             "invalid stochastic sampling distribution parameters");
     const float peak = *std::max_element(logits.begin(), logits.end());
     require(std::isfinite(peak), "model returned a non-finite logit");
     const double inv_temp = 1.0 / static_cast<double>(temperature);
-    std::vector<double> probs(logits.size(), 0.0);
-    double sum = 0.0;
+    const bool use_min_p = min_p > 0.0f;
+    // Logit-space threshold before exp(): p_i >= min_p * p_max <=> z_i >= z_max + T * ln(min_p).
+    // When min_p == 0 and top_p < 1, pre-filter negligible tail entries below z_max - 18 * T
+    // (exp(-18) ~ 1.5e-8) and fall back to full vocab only if remaining mass is insufficient.
+    const float prefilter_cutoff = use_min_p
+        ? static_cast<float>(static_cast<double>(peak) + static_cast<double>(temperature) * std::log(static_cast<double>(min_p)))
+        : (top_p < 1.0f ? static_cast<float>(static_cast<double>(peak) - 18.0 * static_cast<double>(temperature))
+                        : -std::numeric_limits<float>::infinity());
+
+    std::vector<std::pair<llama_token, double>> cand;
+    cand.reserve(std::min<size_t>(logits.size(), 512));
+    double kept_sum = 0.0;
+    double tail_sum = 0.0;
     for (size_t i = 0; i < logits.size(); ++i) {
-        if (std::isfinite(logits[i])) {
-            const double weight = std::exp((static_cast<double>(logits[i]) - peak) * inv_temp);
-            probs[i] = weight;
-            sum += weight;
+        const float z = logits[i];
+        if (!std::isfinite(z)) {
+            continue;
         }
-    }
-    require(std::isfinite(sum) && sum > 0.0, "invalid softmax normalizer");
-    const double inv_sum = 1.0 / sum;
-    for (double & p : probs) {
-        p *= inv_sum;
-    }
-    if (top_p < 1.0f) {
-        // Filter negligible tail entries before sorting to avoid O(V log V) sort
-        // on large vocabularies; fall back to full sort only if mass is insufficient.
-        const double threshold = std::exp(-18.0) * inv_sum;
-        std::vector<size_t> order;
-        order.reserve(256);
-        double filtered_mass = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            if (probs[i] >= threshold) {
-                order.push_back(i);
-                filtered_mass += probs[i];
+        if (z >= prefilter_cutoff) {
+            const double w = std::exp((static_cast<double>(z) - peak) * inv_temp);
+            cand.emplace_back(static_cast<llama_token>(i), w);
+            kept_sum += w;
+        } else if (!use_min_p) {
+            // Only accumulate tail weight if we aren't hard-dropping via min_p.
+            if (static_cast<double>(z) >= static_cast<double>(peak) - 36.0 * static_cast<double>(temperature)) {
+                tail_sum += std::exp((static_cast<double>(z) - peak) * inv_temp);
             }
         }
-        if (filtered_mass < static_cast<double>(top_p)) {
-            order.resize(probs.size());
-            std::iota(order.begin(), order.end(), 0);
-        }
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return probs[a] > probs[b];
-        });
-        double kept_sum = 0.0;
-        size_t cutoff = 0;
-        for (; cutoff < order.size(); ++cutoff) {
-            kept_sum += probs[order[cutoff]];
-            if (kept_sum >= static_cast<double>(top_p)) {
-                ++cutoff;
-                break;
+    }
+    double total_sum = use_min_p ? kept_sum : (kept_sum + tail_sum);
+    require(std::isfinite(total_sum) && total_sum > 0.0 && !cand.empty(), "invalid softmax normalizer");
+
+    if (!use_min_p && top_p < 1.0f && kept_sum < static_cast<double>(top_p) * total_sum) {
+        // Rare flat-distribution fallback: include all finite tokens.
+        cand.clear();
+        cand.reserve(logits.size());
+        total_sum = 0.0;
+        for (size_t i = 0; i < logits.size(); ++i) {
+            if (std::isfinite(logits[i])) {
+                const double w = std::exp((static_cast<double>(logits[i]) - peak) * inv_temp);
+                cand.emplace_back(static_cast<llama_token>(i), w);
+                total_sum += w;
             }
         }
-        std::vector<double> filtered(probs.size(), 0.0);
-        const double inv_kept = 1.0 / kept_sum;
-        for (size_t i = 0; i < cutoff; ++i) {
-            const size_t idx = order[i];
-            filtered[idx] = probs[idx] * inv_kept;
+        kept_sum = total_sum;
+    }
+
+    if (top_p < 1.0f && cand.size() > 1) {
+        // O(N) weighted quickselect to find exact nucleus cutoff without full O(N log N) sort.
+        const double target_mass = static_cast<double>(top_p) * (use_min_p ? kept_sum : total_sum);
+        size_t lo = 0;
+        size_t hi = cand.size();
+        double acc = 0.0;
+        size_t cutoff = cand.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            std::nth_element(cand.begin() + static_cast<std::ptrdiff_t>(lo),
+                             cand.begin() + static_cast<std::ptrdiff_t>(mid),
+                             cand.begin() + static_cast<std::ptrdiff_t>(hi),
+                             [](const auto & a, const auto & b) {
+                                 return a.second > b.second || (a.second == b.second && a.first < b.first);
+                             });
+            double left_sum = 0.0;
+            for (size_t i = lo; i <= mid; ++i) {
+                left_sum += cand[i].second;
+            }
+            if (acc + left_sum >= target_mass) {
+                if (acc + left_sum - cand[mid].second < target_mass) {
+                    cutoff = mid + 1;
+                    kept_sum = acc + left_sum;
+                    break;
+                }
+                hi = mid;
+            } else {
+                acc += left_sum;
+                lo = mid + 1;
+            }
         }
-        probs.swap(filtered);
+        if (cutoff < cand.size()) {
+            cand.resize(cutoff);
+        }
+    }
+
+    const double inv_norm = 1.0 / kept_sum;
+    for (auto & kv : cand) {
+        kv.second *= inv_norm;
+    }
+    return {std::move(cand)};
+}
+
+inline std::vector<double> softmax_top_p(const std::vector<float> & logits, float temperature,
+                                         float top_p, float min_p = 0.0f) {
+    const auto sparse = softmax_top_p_sparse(logits, temperature, top_p, min_p);
+    std::vector<double> probs(logits.size(), 0.0);
+    for (const auto & kv : sparse.entries) {
+        probs[static_cast<size_t>(kv.first)] = kv.second;
     }
     return probs;
 }
 
-static llama_token sample_categorical(const std::vector<double> & probs, std::mt19937_64 & rng) {
+static llama_token sample_categorical_sparse(const SparseProbs & probs, std::mt19937_64 & rng) {
+    require(!probs.entries.empty(), "cannot sample from an empty distribution");
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    double cumulative = 0.0;
+    llama_token fallback = probs.entries.back().first;
+    for (const auto & kv : probs.entries) {
+        if (kv.second > 0.0) {
+            fallback = kv.first;
+            cumulative += kv.second;
+            if (u < cumulative) {
+                return fallback;
+            }
+        }
+    }
+    return fallback;
+}
+
+inline llama_token sample_categorical(const std::vector<double> & probs, std::mt19937_64 & rng) {
     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
     double cumulative = 0.0;
     llama_token fallback = 0;
@@ -577,27 +709,155 @@ static llama_token sample_categorical(const std::vector<double> & probs, std::mt
     return fallback;
 }
 
-static llama_token sample_residual(const std::vector<double> & target,
+static llama_token sample_residual_sparse(const SparseProbs & target,
+                                          const SparseProbs & draft,
+                                          std::mt19937_64 & rng) {
+    std::vector<std::pair<llama_token, double>> residual;
+    residual.reserve(target.entries.size());
+    double sum = 0.0;
+    if (draft.entries.size() > 64 && target.entries.size() > 64) {
+        std::unordered_map<llama_token, double> draft_map;
+        draft_map.reserve(draft.entries.size() * 2);
+        for (const auto & kv : draft.entries) {
+            draft_map.emplace(kv.first, kv.second);
+        }
+        for (const auto & kv : target.entries) {
+            const auto it = draft_map.find(kv.first);
+            const double q = it != draft_map.end() ? it->second : 0.0;
+            const double diff = kv.second - q;
+            if (diff > 0.0) {
+                residual.emplace_back(kv.first, diff);
+                sum += diff;
+            }
+        }
+    } else {
+        for (const auto & kv : target.entries) {
+            const double diff = kv.second - draft.prob(kv.first);
+            if (diff > 0.0) {
+                residual.emplace_back(kv.first, diff);
+                sum += diff;
+            }
+        }
+    }
+    if (!(sum > 0.0)) {
+        return sample_categorical_sparse(target, rng);
+    }
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * sum;
+    double cumulative = 0.0;
+    llama_token fallback = residual.back().first;
+    for (const auto & kv : residual) {
+        fallback = kv.first;
+        cumulative += kv.second;
+        if (u < cumulative) {
+            return fallback;
+        }
+    }
+    return fallback;
+}
+
+// Exact residual sampling for Dirac draft q(x) = 1[x == rejected_tok]:
+// max(0, p(x) - q(x)) = p(x) for x != rejected_tok and 0 for x == rejected_tok.
+static llama_token sample_dirac_residual_sparse(const SparseProbs & target,
+                                                llama_token rejected_tok,
+                                                std::mt19937_64 & rng) {
+    double sum = 0.0;
+    for (const auto & kv : target.entries) {
+        if (kv.first != rejected_tok && kv.second > 0.0) {
+            sum += kv.second;
+        }
+    }
+    if (!(sum > 0.0)) {
+        return sample_categorical_sparse(target, rng);
+    }
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * sum;
+    double cumulative = 0.0;
+    llama_token fallback = target.entries.back().first;
+    for (const auto & kv : target.entries) {
+        if (kv.first != rejected_tok && kv.second > 0.0) {
+            fallback = kv.first;
+            cumulative += kv.second;
+            if (u < cumulative) {
+                return fallback;
+            }
+        }
+    }
+    return fallback;
+}
+
+inline llama_token sample_residual(const std::vector<double> & target,
                                    const std::vector<double> & draft,
                                    std::mt19937_64 & rng) {
-    std::vector<double> residual(target.size(), 0.0);
+    // Sparse single-pass residual collection without allocating a dense O(V) vector.
+    std::vector<std::pair<llama_token, double>> sparse;
+    sparse.reserve(128);
     double sum = 0.0;
     for (size_t i = 0; i < target.size(); ++i) {
         const double diff = target[i] - draft[i];
         if (diff > 0.0) {
-            residual[i] = diff;
+            sparse.emplace_back(static_cast<llama_token>(i), diff);
             sum += diff;
         }
     }
     if (!(sum > 0.0)) {
         return sample_categorical(target, rng);
     }
-    const double inv_sum = 1.0 / sum;
-    for (double & p : residual) {
-        p *= inv_sum;
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * sum;
+    double cumulative = 0.0;
+    llama_token fallback = sparse.back().first;
+    for (const auto & kv : sparse) {
+        fallback = kv.first;
+        cumulative += kv.second;
+        if (u < cumulative) {
+            return fallback;
+        }
     }
-    return sample_categorical(residual, rng);
+    return fallback;
 }
+
+// Zero-FLOP Prompt-Lookup Decoding (PLD): scans recent prompt + generated token history
+// for the longest matching suffix n-gram (max_ngram down to min_ngram) and returns up to
+// max_draft continuation tokens for exact Dirac speculative verification.
+class PromptLookupDraft {
+public:
+    static std::vector<llama_token> lookup(const std::vector<llama_token> & history,
+                                           int max_draft, int max_ngram = 4, int min_ngram = 2,
+                                           int max_window = 4096) {
+        const int n = static_cast<int>(history.size());
+        if (max_draft <= 0 || n < min_ngram + 1) {
+            return {};
+        }
+        const int start_floor = std::max(0, n - max_window);
+        const int hi_n = std::min(max_ngram, n - 1);
+        for (int gram = hi_n; gram >= min_ngram; --gram) {
+            const int needle_start = n - gram;
+            const llama_token last_tok = history[static_cast<size_t>(n - 1)];
+            // Scan backwards so the most recent matching context wins.
+            for (int pos = needle_start - 1; pos >= start_floor; --pos) {
+                if (history[static_cast<size_t>(pos + gram - 1)] != last_tok) {
+                    continue;
+                }
+                bool match = true;
+                for (int k = 0; k < gram - 1; ++k) {
+                    if (history[static_cast<size_t>(pos + k)] !=
+                        history[static_cast<size_t>(needle_start + k)]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    const int cont_start = pos + gram;
+                    const int avail = std::min(max_draft, n - cont_start);
+                    if (avail > 0) {
+                        return std::vector<llama_token>(
+                            history.begin() + cont_start,
+                            history.begin() + cont_start + avail);
+                    }
+                }
+            }
+        }
+        return {};
+    }
+};
 
 static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama_model * model,
                     const std::vector<llama_token> & prompt, int budget, int threads,
@@ -607,7 +867,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false, int pld_max_draft = 0) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -626,19 +886,30 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     // Its first archived block then has the same alignment as a fresh prefill.
     const int transition_tail = complete == 0 && tail + budget >= chunk ? hierarchy.prompt_tail : 0;
     const int rolling_tail = tools.empty() ? hierarchy.prompt_tail : 0;
-    // Both sessions request only the last output row, including during batched prefill.
-    Session coarse(model, std::max(1, complete + (tail + budget + transition_tail) / chunk),
-                   threads, true, 1, 0, compact_kv);
+    const bool use_latent_prefix = hierarchy.has_learned_converter() ||
+                                   (teacher && allow_experimental_teacher_prefix);
+    // Skip allocating the coarse session & KV cache when coarse latent prefixes are unused.
+    std::unique_ptr<Session> coarse;
+    if (use_latent_prefix) {
+        coarse = std::make_unique<Session>(
+            model, std::max(1, complete + (tail + budget + transition_tail) / chunk),
+            threads, true, 1, 0, compact_kv, nullptr, nullptr, true);
+        coarse->fast_prefill = fast_prefill;
+    }
+    int coarse_positions = 0;
     const int legacy_bound = chunk + hierarchy.prefix + hierarchy.retrieval_tokens
                              + hierarchy.tool_context_tokens + hierarchy.active_turn_tokens;
     const int instruction_budget = rolling_tail ? std::max(rolling_tail, chunk / 2) : 0;
     const int bound = std::max(legacy_bound, chunk + rolling_tail + hierarchy.prefix +
                                           instruction_budget + 16 + 4 * hierarchy.retrieval_tokens);
     const bool use_mtp = hierarchy.has_mtp() && !teacher && (sampler == nullptr || sampling.temperature > 0.0f);
+    const bool use_pld = !use_mtp && pld_max_draft > 0 && !teacher &&
+                         (sampler == nullptr || sampling.temperature > 0.0f);
+    const int spec_max_draft = use_mtp ? hierarchy.mtp_steps : (use_pld ? pld_max_draft : 0);
     Session local(model, bound, threads, use_mtp,
-                  use_mtp ? static_cast<uint32_t>(hierarchy.mtp_steps + 1) : 1,
-                  use_mtp ? hierarchy.mtp_steps : 0, compact_kv);
-    coarse.fast_prefill = local.fast_prefill = fast_prefill;
+                  spec_max_draft > 0 ? static_cast<uint32_t>(spec_max_draft + 1) : 1,
+                  spec_max_draft, compact_kv);
+    local.fast_prefill = fast_prefill;
     const auto before_prefill = Clock::now();
     ResponsePrefix response(std::move(starts));
     PromptRecall recall(vocab, prompt, tools.empty() ? hierarchy.retrieval_tokens : 0, rendered);
@@ -646,8 +917,6 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const auto user_header = recall.user_header_range();
     const int user_hdr_begin = user_header.first;
     const int user_hdr_end = user_header.second;
-    const bool use_latent_prefix = hierarchy.has_learned_converter() ||
-                                   (teacher && allow_experimental_teacher_prefix);
     int archived = archive;
     int copied = 0;
     size_t teacher_latent_rows_peak = 0;
@@ -670,7 +939,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         const bool has_header = hdr_stop > user_hdr_begin;
         bool moved_header = false;
         if (use_latent_prefix) {
-            const auto prefix_latents = hierarchy.condition(coarse.hidden());
+            const auto prefix_latents = hierarchy.condition(coarse->hidden());
             const bool non_zero_prefix = std::any_of(prefix_latents.begin(), prefix_latents.end(),
                 [](const std::vector<float> & row) {
                     return std::any_of(row.begin(), row.end(), [](float v) { return v != 0.0f; });
@@ -713,16 +982,21 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         copied = std::max(copied, static_cast<int>(recovered.size()));
     };
 
-    std::vector<std::vector<float>> latents;
-    constexpr int prefill_batch = 128;
-    for (int offset = 0, i = 0; offset < archive; ++i) {
-        const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
-        offset += count;
-        if (i + 1 == complete || latents.size() == prefill_batch) {
-            coarse.prefill_latents(latents, i + 1 == complete);
-            latents.clear();
+    if (use_latent_prefix) {
+        std::vector<std::vector<float>> latents;
+        constexpr int prefill_batch = 128;
+        for (int offset = 0, i = 0; offset < archive; ++i) {
+            const int count = (i == 0 && partial) ? partial : chunk;
+            latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
+            offset += count;
+            if (i + 1 == complete || latents.size() == prefill_batch) {
+                coarse->prefill_latents(latents, i + 1 == complete);
+                latents.clear();
+            }
         }
+        coarse_positions = coarse->position;
+    } else {
+        coarse_positions = complete;
     }
     if (complete > 0) {
         apply_parent(false);
@@ -744,8 +1018,19 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     int mtp_drafted = 0;
     int mtp_accepted = 0;
     int mtp_verify_batches = 0;
+    int pld_drafted = 0;
+    int pld_accepted = 0;
+    int pld_verify_batches = 0;
     auto sampled_first = started, sampled_last = started;
-    if (!use_mtp) {
+    const auto advance_coarse = [&](int consumed) {
+        if (use_latent_prefix) {
+            coarse->step(hierarchy.summarize(weights, current.data(), consumed));
+            coarse_positions = coarse->position;
+        } else {
+            ++coarse_positions;
+        }
+    };
+    if (!use_mtp && !use_pld) {
         for (int i = 0; i < budget; ++i) {
             const auto vocabulary = llama_vocab_n_tokens(vocab);
             llama_token token;
@@ -773,11 +1058,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 break;
             }
             current.push_back(token);
-            const bool first_transition = coarse.position == 0;
+            const bool first_transition = coarse_positions == 0;
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                advance_coarse(consumed);
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 apply_parent(true);
@@ -789,6 +1074,171 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             }
             local_peak = std::max(local_peak, static_cast<int>(local.position));
         }
+    } else if (use_pld) {
+        const int vocabulary = llama_vocab_n_tokens(vocab);
+        const bool stochastic = sampling.temperature > 0.0f;
+        std::mt19937_64 rng(sampling.seed);
+        bool has_rolled_over = false;
+        std::vector<llama_token> pld_history;
+        pld_history.reserve(prompt.size() + static_cast<size_t>(budget));
+        pld_history.insert(pld_history.end(), prompt.begin(), prompt.end());
+        const auto sample_next = [&]() -> llama_token {
+            if (response.active()) {
+                return response.sample(local, sampler, vocabulary);
+            }
+            if (stochastic) {
+                const auto p = softmax_top_p_sparse(local.logits(vocabulary), sampling.temperature,
+                                                    sampling.top_p, sampling.min_p);
+                return sample_categorical_sparse(p, rng);
+            }
+            return local.sample(nullptr, vocabulary, {});
+        };
+        const auto greedy_argmax = [](const std::vector<float> & row) -> llama_token {
+            const auto best = std::max_element(row.begin(), row.end());
+            require(std::isfinite(*best), "model returned a non-finite logit");
+            return static_cast<llama_token>(best - row.begin());
+        };
+
+        llama_token token = sample_next();
+        sampled_first = sampled_last = Clock::now();
+        tokens.push_back(token);
+        pld_history.push_back(token);
+        if (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens))) {
+            stopped = true;
+        }
+        while (!stopped && static_cast<int>(tokens.size()) < budget) {
+            current.push_back(token);
+            const bool first_transition = coarse_positions == 0;
+            const int threshold = chunk + (first_transition ? 0 : rolling_tail);
+            if (static_cast<int>(current.size()) == threshold) {
+                const int consumed = first_transition ? chunk - transition_tail : chunk;
+                advance_coarse(consumed);
+                current.erase(current.begin(), current.begin() + consumed);
+                archived = std::min(length, archived + consumed);
+                has_rolled_over = true;
+                apply_parent(true);
+                if (!current.empty()) {
+                    local.append(current.data(), static_cast<int>(current.size()));
+                }
+                local_peak = std::max(local_peak, static_cast<int>(local.position));
+                token = sample_next();
+                sampled_last = Clock::now();
+                tokens.push_back(token);
+                pld_history.push_back(token);
+                if (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens))) {
+                    stopped = true;
+                }
+                continue;
+            }
+            const int remaining_budget = budget - static_cast<int>(tokens.size());
+            const int room_before_rollover = threshold - 1 - static_cast<int>(current.size());
+            const int room_in_bound = bound - static_cast<int>(local.position) - 1;
+            const int max_k = response.active()
+                ? 0
+                : std::min({pld_max_draft, remaining_budget - 1, room_before_rollover, room_in_bound});
+            const auto draft_tokens_vec = max_k > 0 ? PromptLookupDraft::lookup(pld_history, max_k)
+                                                    : std::vector<llama_token>{};
+            const int k = static_cast<int>(draft_tokens_vec.size());
+            if (k <= 0) {
+                local.step(token);
+                local_peak = std::max(local_peak, static_cast<int>(local.position));
+                token = sample_next();
+                sampled_last = Clock::now();
+                tokens.push_back(token);
+                pld_history.push_back(token);
+                if (boundary.ends(vocab, token, in_text) || (observe && !observe(tokens))) {
+                    stopped = true;
+                }
+                continue;
+            }
+
+            std::vector<llama_token> verify_tokens;
+            verify_tokens.reserve(static_cast<size_t>(k) + 1);
+            verify_tokens.push_back(token);
+            verify_tokens.insert(verify_tokens.end(), draft_tokens_vec.begin(), draft_tokens_vec.end());
+
+            const llama_pos pos_before = local.position;
+            const auto target_logits = local.verify_batch(verify_tokens.data(), k + 1, vocabulary);
+            local_peak = std::max(local_peak, static_cast<int>(local.position));
+            ++pld_verify_batches;
+            pld_drafted += k;
+
+            int accepted = 0;
+            bool rejected = false;
+            llama_token next_token = LLAMA_TOKEN_NULL;
+            for (int j = 0; j < k; ++j) {
+                const llama_token draft_tok = verify_tokens[static_cast<size_t>(j) + 1];
+                llama_token verified_tok = LLAMA_TOKEN_NULL;
+                bool match = false;
+                if (stochastic) {
+                    const auto p = softmax_top_p_sparse(target_logits[static_cast<size_t>(j)],
+                                                        sampling.temperature, sampling.top_p, sampling.min_p);
+                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                    // Exact Dirac acceptance: P(accept draft_tok) = p(draft_tok).
+                    if (u <= p.prob(draft_tok)) {
+                        verified_tok = draft_tok;
+                        match = true;
+                    } else {
+                        verified_tok = sample_dirac_residual_sparse(p, draft_tok, rng);
+                        match = false;
+                    }
+                } else {
+                    verified_tok = greedy_argmax(target_logits[static_cast<size_t>(j)]);
+                    match = (verified_tok == draft_tok);
+                }
+                sampled_last = Clock::now();
+                tokens.push_back(verified_tok);
+                pld_history.push_back(verified_tok);
+                if (match) {
+                    ++accepted;
+                    ++pld_accepted;
+                }
+                if (boundary.ends(vocab, verified_tok, in_text) || (observe && !observe(tokens))) {
+                    stopped = true;
+                    break;
+                }
+                if (match) {
+                    current.push_back(verified_tok);
+                } else {
+                    rejected = true;
+                    next_token = verified_tok;
+                    break;
+                }
+            }
+            if (stopped) {
+                break;
+            }
+            if (rejected) {
+                const llama_pos keep_pos = pos_before + accepted + 1;
+                if (!local.truncate(keep_pos)) {
+                    if (coarse_positions > 0) {
+                        apply_parent(has_rolled_over);
+                    } else {
+                        local.reset();
+                    }
+                    if (!current.empty()) {
+                        local.append(current.data(), static_cast<int>(current.size()));
+                    }
+                }
+                token = next_token;
+            } else {
+                if (stochastic) {
+                    const auto p = softmax_top_p_sparse(target_logits[static_cast<size_t>(k)],
+                                                        sampling.temperature, sampling.top_p, sampling.min_p);
+                    next_token = sample_categorical_sparse(p, rng);
+                } else {
+                    next_token = greedy_argmax(target_logits[static_cast<size_t>(k)]);
+                }
+                sampled_last = Clock::now();
+                tokens.push_back(next_token);
+                pld_history.push_back(next_token);
+                if (boundary.ends(vocab, next_token, in_text) || (observe && !observe(tokens))) {
+                    stopped = true;
+                    break;
+                }
+                token = next_token;
+            }
+        }
     } else {
         const int vocabulary = llama_vocab_n_tokens(vocab);
         const bool stochastic = sampling.temperature > 0.0f;
@@ -799,8 +1249,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 return response.sample(local, sampler, vocabulary);
             }
             if (stochastic) {
-                const auto p = softmax_top_p(local.logits(vocabulary), sampling.temperature, sampling.top_p);
-                return sample_categorical(p, rng);
+                const auto p = softmax_top_p_sparse(local.logits(vocabulary), sampling.temperature,
+                                                    sampling.top_p, sampling.min_p);
+                return sample_categorical_sparse(p, rng);
             }
             return local.sample(nullptr, vocabulary, {});
         };
@@ -819,11 +1270,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         }
         while (!stopped && static_cast<int>(tokens.size()) < budget) {
             current.push_back(token);
-            const bool first_transition = coarse.position == 0;
+            const bool first_transition = coarse_positions == 0;
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                advance_coarse(consumed);
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
@@ -860,23 +1311,26 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 continue;
             }
 
-            const auto draft_hiddens = hierarchy.predict_mtp(
-                pending_hidden, weights.normalized_embedding(token), k);
-            const auto draft_logits = weights.project_logits(draft_hiddens, k, vocabulary, threads);
+            const auto mtp_latent = hierarchy.predict_mtp_latent(
+                pending_hidden, weights.normalized_embedding(token));
+            const auto draft_logits = weights.project_mtp_fused(
+                mtp_latent.latent, mtp_latent.hidden_rms, k, vocabulary, threads,
+                hierarchy.mtp_up_weights(), hierarchy.mtp_rank, hierarchy.mtp_steps);
             std::vector<llama_token> verify_tokens;
             verify_tokens.reserve(static_cast<size_t>(k) + 1);
             verify_tokens.push_back(token);
-            std::vector<std::vector<double>> draft_probs;
+            std::vector<SparseProbs> draft_probs;
             if (stochastic) {
                 draft_probs.reserve(k);
             }
             for (int j = 0; j < k; ++j) {
                 if (stochastic) {
-                    auto q = softmax_top_p(draft_logits[j], sampling.temperature, sampling.top_p);
-                    verify_tokens.push_back(sample_categorical(q, rng));
+                    auto q = softmax_top_p_sparse(draft_logits[static_cast<size_t>(j)],
+                                                  sampling.temperature, sampling.top_p, sampling.min_p);
+                    verify_tokens.push_back(sample_categorical_sparse(q, rng));
                     draft_probs.push_back(std::move(q));
                 } else {
-                    verify_tokens.push_back(greedy_argmax(draft_logits[j]));
+                    verify_tokens.push_back(greedy_argmax(draft_logits[static_cast<size_t>(j)]));
                 }
             }
 
@@ -891,22 +1345,24 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             llama_token next_token = LLAMA_TOKEN_NULL;
             int next_hidden_index = k;
             for (int j = 0; j < k; ++j) {
-                const llama_token draft_tok = verify_tokens[j + 1];
+                const llama_token draft_tok = verify_tokens[static_cast<size_t>(j) + 1];
                 llama_token verified_tok = LLAMA_TOKEN_NULL;
                 bool match = false;
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[j], sampling.temperature, sampling.top_p);
-                    const auto & q = draft_probs[j];
+                    const auto p = softmax_top_p_sparse(target_logits[static_cast<size_t>(j)],
+                                                        sampling.temperature, sampling.top_p, sampling.min_p);
+                    const auto & q = draft_probs[static_cast<size_t>(j)];
+                    const double q_tok = q.prob(draft_tok);
                     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
-                    if (q[draft_tok] > 0.0 && u * q[draft_tok] <= p[draft_tok]) {
+                    if (q_tok > 0.0 && u * q_tok <= p.prob(draft_tok)) {
                         verified_tok = draft_tok;
                         match = true;
                     } else {
-                        verified_tok = sample_residual(p, q, rng);
+                        verified_tok = sample_residual_sparse(p, q, rng);
                         match = false;
                     }
                 } else {
-                    verified_tok = greedy_argmax(target_logits[j]);
+                    verified_tok = greedy_argmax(target_logits[static_cast<size_t>(j)]);
                     match = (verified_tok == draft_tok);
                 }
                 sampled_last = Clock::now();
@@ -935,7 +1391,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 pending_hidden = local.hidden(next_hidden_index);
                 const llama_pos keep_pos = pos_before + accepted + 1;
                 if (!local.truncate(keep_pos)) {
-                    if (coarse.position > 0) {
+                    if (coarse_positions > 0) {
                         apply_parent(has_rolled_over);
                     } else {
                         local.reset();
@@ -947,10 +1403,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 token = next_token;
             } else {
                 if (stochastic) {
-                    const auto p = softmax_top_p(target_logits[k], sampling.temperature, sampling.top_p);
-                    next_token = sample_categorical(p, rng);
+                    const auto p = softmax_top_p_sparse(target_logits[static_cast<size_t>(k)],
+                                                        sampling.temperature, sampling.top_p, sampling.min_p);
+                    next_token = sample_categorical_sparse(p, rng);
                 } else {
-                    next_token = greedy_argmax(target_logits[k]);
+                    next_token = greedy_argmax(target_logits[static_cast<size_t>(k)]);
                 }
                 sampled_last = Clock::now();
                 tokens.push_back(next_token);
@@ -970,13 +1427,18 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             {"first_seconds", std::chrono::duration<double>(sampled_first - started).count()},
             {"decode_seconds", std::chrono::duration<double>(sampled_last - sampled_first).count()},
             {"total_seconds", std::chrono::duration<double>(Clock::now() - started).count()},
-            {"global_positions", coarse.position}, {"max_local_positions", local_peak},
+            {"global_positions", coarse_positions}, {"max_local_positions", local_peak},
             {"copied_archive_tokens", copied}, {"tool_context_tokens", tools.size()},
             {"active_turn_tokens", turn.prefix.size()}, {"kv_type", compact_kv ? "q8_0" : "f16"}};
     if (use_mtp) {
         result["mtp_drafted"] = mtp_drafted;
         result["mtp_accepted"] = mtp_accepted;
         result["mtp_verify_batches"] = mtp_verify_batches;
+    }
+    if (use_pld) {
+        result["pld_drafted"] = pld_drafted;
+        result["pld_accepted"] = pld_accepted;
+        result["pld_verify_batches"] = pld_verify_batches;
     }
     if (rendered.end > rendered.begin)
         result["rendered_user_span_tokens"] = rendered.end - rendered.begin;

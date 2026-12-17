@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <regex>
@@ -30,6 +31,7 @@
 #endif
 #ifndef _WIN32
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -47,6 +49,46 @@ static unsigned lowest_bit(uint32_t value) {
 #else
     return static_cast<unsigned>(__builtin_ctz(value));
 #endif
+}
+
+// 4-way unrolled dot product for auto-vectorized FMA accumulation without
+// loop-carried floating-point dependency stalls.
+static inline float dot_f32(const float * a, const float * b, size_t n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    const size_t n4 = n & ~size_t(3);
+    size_t i = 0;
+    for (; i < n4; i += 4) {
+        s0 += a[i]     * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+// Decouple CPU prefill batch threads from single-token decode threads.
+static int resolve_batch_threads(int decode_threads, int explicit_batch_threads = 0) {
+    if (explicit_batch_threads > 0) {
+        return std::clamp(explicit_batch_threads, 1, 256);
+    }
+    if (const char * env = std::getenv("PHOTON_THREADS_BATCH")) {
+        if (*env != '\0') {
+            char * stop = nullptr;
+            const long parsed = std::strtol(env, &stop, 10);
+            if (stop != env && *stop == '\0' && parsed >= 1 && parsed <= 256) {
+                return static_cast<int>(parsed);
+            }
+        }
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw > static_cast<unsigned>(decode_threads)) {
+        return static_cast<int>(std::min<unsigned>(hw, 256u));
+    }
+    return decode_threads;
 }
 
 // Set by --device gpu: the GPU may be any backend's (CUDA first), not CUDA's alone.
@@ -289,6 +331,49 @@ public:
         return result;
     }
 
+    // Precompute and apply fused low-rank MTP heads M_j = W_out @ U_j (shape V x r)
+    // so draft logits cost O(k * V * r) instead of O(k * V * d) when r << d.
+    std::vector<std::vector<float>> project_mtp_fused(const std::vector<float> & latent,
+                                                      float hidden_rms, int steps, int vocabulary,
+                                                      int threads, const std::vector<float> & mtp_up,
+                                                      int mtp_rank, int total_mtp_steps) {
+        require(steps > 0 && steps <= total_mtp_steps, "invalid fused MTP step count");
+        require(static_cast<int>(latent.size()) == mtp_rank && mtp_rank > 0, "invalid fused MTP latent size");
+        constexpr size_t max_fused_bytes = 512ULL * 1024 * 1024;
+        const size_t needed_bytes = static_cast<size_t>(total_mtp_steps) *
+                                    static_cast<size_t>(vocabulary) *
+                                    static_cast<size_t>(mtp_rank) * sizeof(float);
+        const bool can_fuse = (mtp_rank * 4 <= width) && (needed_bytes <= max_fused_bytes);
+        if (!can_fuse) {
+            std::vector<float> hiddens(static_cast<size_t>(steps) * width);
+            for (int row = 0; row < steps * width; ++row) {
+                hiddens[row] = hidden_rms * dot_f32(
+                    latent.data(), mtp_up.data() + static_cast<size_t>(row) * mtp_rank,
+                    static_cast<size_t>(mtp_rank));
+            }
+            return project_logits(hiddens, steps, vocabulary, threads);
+        }
+        ensure_output_projection(prefer_gpu_projection);
+        require(vocabulary > 0 && vocabulary <= out_rows, "output projection vocabulary mismatch");
+        if (fused_mtp_ptr != mtp_up.data() || fused_mtp_steps != total_mtp_steps ||
+            fused_mtp_rank != mtp_rank || fused_mtp_vocab != vocabulary) {
+            build_fused_mtp_heads(mtp_up, mtp_rank, total_mtp_steps, vocabulary, threads);
+        }
+        std::vector<std::vector<float>> result(static_cast<size_t>(steps), std::vector<float>(vocabulary));
+        const size_t r = static_cast<size_t>(mtp_rank);
+        const size_t step_stride = static_cast<size_t>(vocabulary) * r;
+        const bool has_bias = !out_bias_host.empty();
+        for (int j = 0; j < steps; ++j) {
+            const float * head = fused_mtp_heads.data() + static_cast<size_t>(j) * step_stride;
+            float * dst = result[static_cast<size_t>(j)].data();
+            for (int v = 0; v < vocabulary; ++v) {
+                const float val = hidden_rms * dot_f32(head + static_cast<size_t>(v) * r, latent.data(), r);
+                dst[v] = has_bias ? (val + out_bias_host[static_cast<size_t>(v)]) : val;
+            }
+        }
+        return result;
+    }
+
     fs::path path;
     int width = 0;
     bool token_conditioned = false;
@@ -382,7 +467,67 @@ private:
         load_tensor(out_weight, w_offset, w_bytes);
         if (out_bias) {
             load_tensor(out_bias, bias_offset, bias_bytes);
+            out_bias_host.resize(static_cast<size_t>(out_rows));
+            if (bias_type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(out_bias, out_bias_host.data(), 0,
+                                        out_bias_host.size() * sizeof(float));
+            } else {
+                std::vector<uint8_t> raw(bias_bytes);
+                ggml_backend_tensor_get(out_bias, raw.data(), 0, bias_bytes);
+                const auto convert = ggml_get_type_traits(bias_type)->to_float;
+                require(convert != nullptr, "unsupported output bias quantization type");
+                convert(raw.data(), out_bias_host.data(), static_cast<int>(out_rows));
+            }
         }
+    }
+
+    void build_fused_mtp_heads(const std::vector<float> & mtp_up, int mtp_rank,
+                               int total_mtp_steps, int vocabulary, int threads) {
+        if (out_set_n_threads && out_threads != threads) {
+            out_set_n_threads(out_backend, threads);
+            out_threads = threads;
+        }
+        std::vector<uint8_t> meta(ggml_tensor_overhead() * 8 + ggml_graph_overhead(), 0);
+        ggml_init_params gparams{meta.size(), meta.data(), true};
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> gctx(ggml_init(gparams), ggml_free);
+        require(bool(gctx), "could not allocate fused MTP head graph context");
+        ggml_tensor * u_in = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, width, mtp_rank);
+        ggml_set_input(u_in);
+        ggml_tensor * prod = ggml_mul_mat(gctx.get(), out_weight, u_in);
+        ggml_set_output(prod);
+        ggml_cgraph * graph = ggml_new_graph(gctx.get());
+        ggml_build_forward_expand(graph, prod);
+        require(ggml_gallocr_alloc_graph(out_galloc, graph),
+                "could not allocate fused MTP head compute graph");
+
+        std::vector<float> u_cols(static_cast<size_t>(mtp_rank) * width);
+        std::vector<float> prod_buf(static_cast<size_t>(mtp_rank) * out_rows);
+        fused_mtp_heads.resize(static_cast<size_t>(total_mtp_steps) * vocabulary * mtp_rank);
+        const size_t step_stride = static_cast<size_t>(vocabulary) * mtp_rank;
+        for (int j = 0; j < total_mtp_steps; ++j) {
+            const float * step_up = mtp_up.data() + static_cast<size_t>(j) * width * mtp_rank;
+            for (int c = 0; c < mtp_rank; ++c) {
+                float * col = u_cols.data() + static_cast<size_t>(c) * width;
+                for (int d = 0; d < width; ++d) {
+                    col[d] = step_up[static_cast<size_t>(d) * mtp_rank + c];
+                }
+            }
+            ggml_backend_tensor_set(u_in, u_cols.data(), 0, u_cols.size() * sizeof(float));
+            require(ggml_backend_graph_compute(out_backend, graph) == GGML_STATUS_SUCCESS,
+                    "fused MTP head precompute failed");
+            ggml_backend_tensor_get(prod, prod_buf.data(), 0, prod_buf.size() * sizeof(float));
+            float * dst = fused_mtp_heads.data() + static_cast<size_t>(j) * step_stride;
+            for (int v = 0; v < vocabulary; ++v) {
+                float * row = dst + static_cast<size_t>(v) * mtp_rank;
+                for (int c = 0; c < mtp_rank; ++c) {
+                    row[c] = prod_buf[static_cast<size_t>(c) * out_rows + v];
+                }
+            }
+        }
+        fused_mtp_ptr = mtp_up.data();
+        fused_mtp_steps = total_mtp_steps;
+        fused_mtp_rank = mtp_rank;
+        fused_mtp_vocab = vocabulary;
     }
 
     bool inkling_input = false;
@@ -414,6 +559,12 @@ private:
     ggml_tensor * out_logits = nullptr;
     int out_graph_count = 0;
     std::vector<float> out_flat;
+    std::vector<float> out_bias_host;
+    std::vector<float> fused_mtp_heads;
+    const float * fused_mtp_ptr = nullptr;
+    int fused_mtp_steps = 0;
+    int fused_mtp_rank = 0;
+    int fused_mtp_vocab = 0;
 };
 
 using Model = std::unique_ptr<llama_model, decltype(&llama_model_free)>;
@@ -627,26 +778,30 @@ class Session {
 public:
     Session(llama_model * model, int limit, int threads, bool embeddings = true, uint32_t max_outputs = 0,
             int rollback = 0, bool compact_kv = false, ggml_backend_sched_eval_callback callback = nullptr,
-            void * callback_data = nullptr)
+            void * callback_data = nullptr, bool encoder_only = false, int threads_batch = 0)
         : ctx(nullptr, llama_free), batch(nullptr, llama_batch_ext_free) {
         width = llama_model_n_embd_inp(model);
         embeddings_enabled = embeddings;
         use_projected_hidden = embeddings && llama_model_n_embd_out(model) != width;
         capture_projected_hidden = use_projected_hidden;
+        // Encoder-only sessions (e.g. coarse chunk encoder) never read logits; using
+        // LLAMA_POOLING_TYPE_LAST causes llama.cpp's build_logits() to skip lm_head entirely.
+        encoder_only_pooled = encoder_only && embeddings && !use_projected_hidden;
         auto params = llama_context_default_params();
         params.n_ctx = limit;
         params.n_batch = std::min(limit, 512);
         params.n_ubatch = params.n_batch;
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-        params.n_outputs_max = max_outputs;
-        params.n_threads = params.n_threads_batch = threads;
+        params.n_outputs_max = encoder_only_pooled ? 0 : max_outputs;
+        params.n_threads = threads;
+        params.n_threads_batch = resolve_batch_threads(threads, threads_batch);
         params.n_rs_seq = rollback;
         if (compact_kv) {
             params.type_k = GGML_TYPE_Q8_0;
             params.type_v = GGML_TYPE_Q8_0;
         }
         params.embeddings = embeddings && !use_projected_hidden;
-        params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        params.pooling_type = encoder_only_pooled ? LLAMA_POOLING_TYPE_LAST : LLAMA_POOLING_TYPE_NONE;
         require(!use_projected_hidden || !callback, "projected hidden extraction already uses the backend callback");
         params.cb_eval = use_projected_hidden ? read_projected_hidden : callback;
         params.cb_eval_user_data = use_projected_hidden ? this : callback_data;
@@ -676,10 +831,11 @@ public:
         append(&token, 1);
     }
 
-    void append(const llama_token * tokens, int count) {
+    void append(const llama_token * tokens, int count, bool need_logits = true) {
         if (count <= 0) {
             return;
         }
+        capture_last_n = 1;
         if (embeddings_enabled && count > 1) {
             if (!fast_prefill || !use_projected_hidden) {
                 // Requesting native embeddings makes llama.cpp mark every token as an
@@ -693,13 +849,14 @@ public:
                     for (int i = 0; i < length; ++i) {
                         attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
                     }
-                    evaluate(length - 1);
+                    // Intermediate chunks only populate KV cache; skip lm_head projection.
+                    evaluate(length - 1, false);
                 }
                 capture_projected_hidden = use_projected_hidden;
                 llama_set_embeddings(ctx.get(), !use_projected_hidden);
                 llama_batch_ext_clear(batch.get());
                 attach(llama_batch_ext_add_token(batch.get(), 0, tokens[count - 1]));
-                evaluate(0);
+                evaluate(0, need_logits || !use_projected_hidden);
                 return;
             }
             for (int start = 0; start < count; start += batch_size) {
@@ -711,28 +868,30 @@ public:
                 for (int i = 0; i < length; ++i) {
                     attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
                 }
-                evaluate(length - 1);
+                evaluate(length - 1, is_last_chunk && need_logits);
             }
             return;
         }
         for (int start = 0; start < count; start += batch_size) {
             llama_batch_ext_clear(batch.get());
             const int length = std::min(batch_size, count - start);
+            const bool is_last_chunk = (start + length == count);
             for (int i = 0; i < length; ++i) {
                 attach(llama_batch_ext_add_token(batch.get(), 0, tokens[start + i]));
             }
-            evaluate(length - 1);
+            evaluate(length - 1, is_last_chunk && need_logits);
         }
     }
 
     void append_draft(const llama_token * tokens, int count) {
         require(count > 0 && count <= batch_size, "invalid draft batch size");
+        capture_last_n = count;
         llama_batch_ext_clear(batch.get());
         for (int i = 0; i < count; ++i) {
             attach(llama_batch_ext_add_token(batch.get(), 0, tokens[i]));
             require(llama_batch_ext_set_output_logits(batch.get(), i, true), "could not request draft logits");
         }
-        evaluate(count - 1);
+        evaluate(count - 1, true);
     }
 
     std::vector<std::vector<float>> verify_batch(const llama_token * tokens, int count, int vocabulary) {
@@ -795,29 +954,46 @@ public:
 
     void step(const std::vector<float> & state) {
         require(static_cast<int>(state.size()) == width, "latent width mismatch");
+        capture_last_n = 1;
         llama_batch_ext_clear(batch.get());
         const llama_embd embedding{state.data(), 1, state.size()};
         attach(llama_batch_ext_add_embd(batch.get(), 0, embedding));
-        evaluate(0);
+        evaluate(0, true);
     }
 
-    void append_latents(const std::vector<std::vector<float>> & states) {
+    void append_latents(const std::vector<std::vector<float>> & states, bool need_logits = true) {
         require(!states.empty(), "empty latent batch");
+        capture_last_n = 1;
         for (size_t begin = 0; begin < states.size(); begin += batch_size) {
             const size_t end = std::min(states.size(), begin + batch_size);
+            const bool is_last_chunk = (end == states.size());
             llama_batch_ext_clear(batch.get());
             for (size_t index = begin; index < end; ++index) {
                 const auto & row = states[index];
                 require(static_cast<int>(row.size()) == width, "latent width mismatch");
                 attach(llama_batch_ext_add_embd(batch.get(), 0, {row.data(), 1, row.size()}));
             }
-            evaluate(static_cast<int>(end - begin - 1));
+            evaluate(static_cast<int>(end - begin - 1), is_last_chunk && need_logits);
         }
     }
 
     void prefill_latents(const std::vector<std::vector<float>> & states, bool final_batch, bool return_hidden = true) {
         const int count = static_cast<int>(states.size());
         require(count > 0, "empty latent prefill batch");
+        capture_last_n = 1;
+        if (encoder_only_pooled) {
+            for (int start = 0; start < count; start += batch_size) {
+                const int length = std::min(batch_size, count - start);
+                llama_batch_ext_clear(batch.get());
+                for (int i = 0; i < length; ++i) {
+                    const auto & state = states[start + i];
+                    require(static_cast<int>(state.size()) == width, "latent width mismatch");
+                    attach(llama_batch_ext_add_embd(batch.get(), 0, {state.data(), 1, state.size()}));
+                }
+                evaluate(length - 1, true);
+            }
+            return;
+        }
         const bool single_output_tail = final_batch && (!fast_prefill || (return_hidden && !use_projected_hidden));
         const int batched = count - static_cast<int>(single_output_tail);
         for (int start = 0; start < batched; start += batch_size) {
@@ -831,7 +1007,7 @@ public:
                 require(static_cast<int>(state.size()) == width, "latent width mismatch");
                 attach(llama_batch_ext_add_embd(batch.get(), 0, {state.data(), 1, state.size()}));
             }
-            evaluate(length - 1);
+            evaluate(length - 1, is_last_chunk);
         }
         embeddings_enabled = return_hidden;
         capture_projected_hidden = use_projected_hidden && return_hidden;
@@ -851,6 +1027,11 @@ public:
             const float * row = projected_hidden.data() + static_cast<size_t>(resolved) * width;
             return {row, row + width};
         }
+        if (encoder_only_pooled) {
+            const float * state = llama_get_embeddings_seq(ctx.get(), 0);
+            require(state != nullptr, "runtime did not return a pooled encoder hidden state");
+            return {state, state + width};
+        }
         const float * state = llama_get_embeddings_ith(ctx.get(), output_index);
         require(state != nullptr, "runtime did not return a token hidden state");
         return {state, state + width};
@@ -867,6 +1048,21 @@ public:
         float * logits = llama_get_logits_ith(ctx.get(), output_index);
         require(logits != nullptr, "runtime did not return logits");
         if (!allowed.empty()) {
+            if (!sampler) {
+                // O(|allowed|) greedy argmax without mutating or scanning the full vocabulary.
+                llama_token best_token = allowed.front();
+                float best_score = logits[best_token];
+                for (size_t i = 1; i < allowed.size(); ++i) {
+                    const llama_token token = allowed[i];
+                    const float score = logits[token];
+                    if (score > best_score || (score == best_score && token < best_token)) {
+                        best_score = score;
+                        best_token = token;
+                    }
+                }
+                require(std::isfinite(best_score), "model returned a non-finite logit");
+                return best_token;
+            }
             std::vector<float> scores;
             scores.reserve(allowed.size());
             for (const auto token : allowed) {
@@ -898,16 +1094,22 @@ private:
             tensor->nb[0] == sizeof(float);
         if (ask) return selected;
         if (selected) {
-            const size_t rows_captured = static_cast<size_t>(tensor->ne[1]);
-            session.projected_hidden.resize(rows_captured * session.width);
+            const size_t total_rows = static_cast<size_t>(tensor->ne[1]);
+            const size_t keep_rows = (session.capture_last_n > 0 &&
+                                      static_cast<size_t>(session.capture_last_n) < total_rows)
+                ? static_cast<size_t>(session.capture_last_n)
+                : total_rows;
+            const size_t first_row = total_rows - keep_rows;
+            session.projected_hidden.resize(keep_rows * session.width);
             if (tensor->nb[1] == static_cast<size_t>(session.width) * sizeof(float)) {
-                ggml_backend_tensor_get(tensor, session.projected_hidden.data(), 0,
-                                        rows_captured * session.width * sizeof(float));
+                ggml_backend_tensor_get(tensor, session.projected_hidden.data(),
+                                        first_row * tensor->nb[1],
+                                        keep_rows * session.width * sizeof(float));
             } else {
-                for (size_t row = 0; row < rows_captured; ++row) {
+                for (size_t row = 0; row < keep_rows; ++row) {
                     ggml_backend_tensor_get(tensor,
                                             session.projected_hidden.data() + row * session.width,
-                                            row * tensor->nb[1],
+                                            (first_row + row) * tensor->nb[1],
                                             session.width * sizeof(float));
                 }
             }
@@ -923,10 +1125,18 @@ private:
         ++position;
     }
 
-    void evaluate(int last) {
+    void evaluate(int last, bool need_output = true) {
         if (capture_projected_hidden) projected_hidden.clear();
-        require(llama_batch_ext_set_output_logits(batch.get(), last, true) &&
-                    llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
+        if (encoder_only_pooled) {
+            for (int i = 0; i <= last; ++i) {
+                require(llama_batch_ext_set_output_embd(batch.get(), i, true),
+                        "could not mark encoder embedding output");
+            }
+        } else if (need_output && last >= 0) {
+            require(llama_batch_ext_set_output_logits(batch.get(), last, true),
+                    "could not request output logits");
+        }
+        require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0,
                 "Inkling evaluation failed");
     }
 
@@ -934,9 +1144,11 @@ private:
     std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch;
     int width = 0;
     int batch_size = 0;
+    int capture_last_n = 1;
     bool embeddings_enabled = false;
     bool use_projected_hidden = false;
     bool capture_projected_hidden = false;
+    bool encoder_only_pooled = false;
     std::vector<float> projected_hidden;
 };
 
@@ -2126,6 +2338,7 @@ struct SamplingParams {
     float temperature = 0.0f;
     float top_p = 1.0f;
     uint32_t seed = 0;
+    float min_p = 0.0f;
 };
 
 static json full_context(llama_model * model, const std::vector<llama_token> & prompt,
@@ -2138,23 +2351,31 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
     // Inkling also stores short-convolution state. Retain enough snapshots
     // to roll that state back alongside the attention keys and values.
     const int rollback = draft.size() > 1 ? static_cast<int>(draft.size()) - 1 : 0;
-    // Reserve room for ordinary answers before growing towards the caller's
-    // full token budget. Cache allocation must not depend on the user supplying
-    // a small output limit.
-    int room = std::min(budget, 512);
+    // Size KV headroom upfront (up to 8192 tokens) to prevent quadratic prompt
+    // re-prefill when generating long answers, falling back to compact KV or
+    // smaller headroom only if allocation fails.
+    constexpr int max_initial_room = 8192;
+    int room = std::min(budget, max_initial_room);
     std::unique_ptr<Session> target;
     bool compact_kv = false;
     const auto allocate = [&](int snapshots) {
         target.reset();
-        const int limit = static_cast<int>(prompt.size()) + room;
-        try {
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
-        } catch (const std::runtime_error &) {
-            if (compact_kv) {
+        for (;;) {
+            const int limit = static_cast<int>(prompt.size()) + room;
+            try {
+                target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
+                break;
+            } catch (const std::runtime_error &) {
+                if (!compact_kv) {
+                    compact_kv = true;
+                    continue;
+                }
+                if (room > 512) {
+                    room = std::max(512, room / 2);
+                    continue;
+                }
                 throw;
             }
-            compact_kv = true;
-            target = std::make_unique<Session>(model, limit, threads, false, 0, snapshots, compact_kv);
         }
         const auto before_prefill = Clock::now();
         target->append(prompt.data(), prompt.size());
@@ -2241,7 +2462,8 @@ static json recgen(Weights & weights, llama_model * model, const std::vector<lla
     const int complete = static_cast<int>(prompt.size()) / chunk;
     const float scale = rms(weights.embedding(prompt.front()));
     require(std::isfinite(scale) && scale > 0, "invalid original embedding RMS");
-    Session coarse(model, std::max(1, static_cast<int>((prompt.size() + budget) / chunk)), threads);
+    Session coarse(model, std::max(1, static_cast<int>((prompt.size() + budget) / chunk)),
+                   threads, true, 0, 0, false, nullptr, nullptr, true);
     const auto * vocab = llama_model_get_vocab(model);
     PromptRecall recall(vocab, prompt, recall_limit);
     // One parent prefix, retrieved span, recent history, and at most chunk - 1 new positions.
@@ -2436,10 +2658,11 @@ public:
                   const TokenObserver & observe = {}, ResponseStarts starts = {},
                   SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                   bool header_first = false, int inkling_header_begin = -1, bool compact_kv = false,
-                  bool fast_prefill = false) {
+                  bool fast_prefill = false, int pld_max_draft = 0) {
         if (learned) {
             return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
-                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin, true, compact_kv, fast_prefill);
+                           observe, std::move(starts), nullptr, sampling, rendered, header_first,
+                           inkling_header_begin, true, compact_kv, fast_prefill, pld_max_draft);
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -2512,7 +2735,7 @@ public:
 
     json probe_first_transition(const std::vector<llama_token> & tokens, int split, int threads) {
         require(bool(retrofit) && tokens.size() == static_cast<size_t>(retrofit->levels.front().chunk) &&
-                    split > 0 && split < tokens.size(),
+                    split > 0 && split < static_cast<int>(tokens.size()),
                 "first transition requires exactly one chunk and a split inside it");
         const auto * vocab = llama_model_get_vocab(model.get());
         const int vocabulary = llama_vocab_n_tokens(vocab);
@@ -2881,8 +3104,46 @@ static void run(json config, int budget, int threads, const GpuOptions & options
 // rewrite. Raw byte frames let the gateway assemble split UTF-8 characters.
 class TokenStream {
 public:
+    explicit TokenStream(bool no_ack = false) : no_ack(no_ack) {}
+
+    bool poll_cancelled() {
+        if (cancelled || !no_ack) {
+            return cancelled;
+        }
+#ifndef _WIN32
+        while (std::cin.rdbuf()->in_avail() > 0) {
+            std::string command;
+            if (!std::getline(std::cin, command) || command == "stop") {
+                cancelled = true;
+                return true;
+            }
+        }
+        struct pollfd pfd{};
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+        const int ready = ::poll(&pfd, 1, 0);
+        if (ready > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                cancelled = true;
+                return true;
+            }
+            if (pfd.revents & POLLIN) {
+                std::string command;
+                if (!std::getline(std::cin, command) || command == "stop") {
+                    cancelled = true;
+                    return true;
+                }
+            }
+        }
+#endif
+        return cancelled;
+    }
+
     bool emit(const std::string & text, bool final = false) {
         if (cancelled) {
+            return false;
+        }
+        if (no_ack && poll_cancelled()) {
             return false;
         }
         constexpr size_t suffix = 4;
@@ -2894,6 +3155,9 @@ public:
         const std::vector<uint8_t> bytes(text.begin() + committed.size(), text.begin() + end);
         committed.assign(text, 0, end);
         write_json({{"piece", bytes}});
+        if (no_ack) {
+            return !poll_cancelled();
+        }
         std::string command;
         require(bool(std::getline(std::cin, command)) && (command == "continue" || command == "stop"),
                 "invalid stream acknowledgement");
@@ -2904,6 +3168,7 @@ public:
 private:
     std::string committed;
     bool cancelled = false;
+    bool no_ack = false;
 };
 
 static void worker(json config, int context, int threads, GpuOptions options, bool offline_probe = false) {
@@ -2929,23 +3194,25 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
                 {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()},
-                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
+                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()},
+                {"stream_no_ack", true}, {"pld", runtime.supports_compact_kv()}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
-        bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
+        bool stream, stream_no_ack = false, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
+        int pld_max_draft = 0;
         int inkling_header_begin = -1;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
         ResponseStarts starts;
-        float temperature, top_p;
+        float temperature, top_p, min_p = 0.0f;
         uint32_t seed;
         try {
             const auto request = json::parse(line);
             if (offline_probe && request.contains("study_pair_choices")) {
                 const auto tokens = request.at("input_ids").get<std::vector<llama_token>>();
                 const auto choices = request.at("study_pair_choices").get<std::vector<llama_token>>();
-                require(tokens.size() < context_limit && choices.size() == 2,
+                require(static_cast<int>(tokens.size()) < context_limit && choices.size() == 2,
                         "paired choice exceeds context or does not have two options");
                 write_json(runtime.probe_pair_choice(tokens, {choices[0], choices[1]}, threads,
                     request.value("reference", false)));
@@ -2960,7 +3227,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 const auto tokens = request.at("input_ids").get<std::vector<llama_token>>();
                 const auto target = request.at("study_target_token").get<llama_token>();
                 const int vocabulary = llama_vocab_n_tokens(vocab);
-                require(!tokens.empty() && tokens.size() < context_limit && target >= 0 && target < vocabulary &&
+                require(!tokens.empty() && static_cast<int>(tokens.size()) < context_limit && target >= 0 && target < vocabulary &&
                             std::all_of(tokens.begin(), tokens.end(), [vocabulary](llama_token token) {
                                 return token >= 0 && token < vocabulary;
                             }), "invalid tokenized study request");
@@ -2975,7 +3242,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 require(!positions.empty() && positions.size() <= 64 && positions.front() > 0 &&
                             std::adjacent_find(positions.begin(), positions.end(), std::greater_equal<int>()) ==
                                 positions.end() &&
-                            positions.back() < tokens.size() && tokens.size() <= context_limit &&
+                            positions.back() < static_cast<int>(tokens.size()) && static_cast<int>(tokens.size()) <= context_limit &&
                             std::all_of(tokens.begin(), tokens.end(), [vocabulary](llama_token token) {
                                 return token >= 0 && token < vocabulary;
                             }), "invalid native teacher request");
@@ -3003,6 +3270,10 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     "invalid generation budget");
             const int requested = limit.get<int>();
             stream = request.value("stream", false);
+            stream_no_ack = request.value("stream_no_ack", false);
+            pld_max_draft = request.value("pld_max_draft",
+                                          request.value("prompt_lookup_decoding", false) ? 4 : 0);
+            require(pld_max_draft >= 0 && pld_max_draft <= 16, "invalid pld_max_draft");
             reference = offline_probe && request.value("reference", false);
             omit_initial_prefix = offline_probe && request.value("omit_initial_prefix", false);
             require(!omit_initial_prefix || (!reference && !stream), "initial prefix ablation is offline only");
@@ -3018,9 +3289,10 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             stop_at_text_end = request.value("stop_at_text_end", !framed);
             temperature = request.at("temperature").get<float>();
             top_p = request.at("top_p").get<float>();
+            min_p = request.value("min_p", 0.0f);
             seed = request.at("seed").get<uint32_t>();
             require(temperature >= 0 && temperature <= 2 &&
-                        top_p > 0 && top_p <= 1, "invalid generation settings");
+                        top_p > 0 && top_p <= 1 && min_p >= 0 && min_p <= 1, "invalid generation settings");
             std::string text;
             if (portable && request.contains("messages")) {
                 const auto messages = request.at("messages");
@@ -3106,10 +3378,13 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
         if (temperature > 0) {
             sampler.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(temperature));
+            if (min_p > 0.0f) {
+                llama_sampler_chain_add(sampler.get(), llama_sampler_init_min_p(min_p, 1));
+            }
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_top_p(top_p, 1));
             llama_sampler_chain_add(sampler.get(), llama_sampler_init_dist(seed));
         }
-        TokenStream output;
+        TokenStream output(stream_no_ack);
         TokenObserver observe;
         if (stream) {
             write_json({{"accepted", true}});
@@ -3124,7 +3399,8 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 : reference
                     ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
                     : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
-                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill);
+                                       SamplingParams{temperature, top_p, seed, min_p}, rendered, header_first,
+                                       inkling_header_begin, compact_kv, fast_prefill, pld_max_draft);
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }
