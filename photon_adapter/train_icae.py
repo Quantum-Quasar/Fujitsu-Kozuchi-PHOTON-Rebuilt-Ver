@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from photon_adapter.curriculum import icae_p0_curriculum, recommend_soft_tokens
+from photon_adapter.frontier_optimizers import SUPPORTED_OPTIMIZERS, build_torch_optimizer
 from photon_adapter.greedy_eval import evaluate_greedy_fact
 from photon_adapter.icae_encoder import ICAEEncoder
 from photon_adapter.losses import ae_full_loss, isolated_qa_kl, isolated_qa_loss
@@ -44,6 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ae-steps", type=int, default=300)
     parser.add_argument("--qa-steps", type=int, default=300)
     parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument(
+        "--optimizer",
+        choices=SUPPORTED_OPTIMIZERS,
+        default="adamw",
+        help="Optimizer for ICAE LoRA & memory slot training (default: adamw)",
+    )
     parser.add_argument("--ae-max-tokens", type=int, default=512,
                         help="Cap AE reconstruction length for VRAM (rotating window if longer)")
     parser.add_argument("--ae-fact-bias", type=float, default=0.7,
@@ -86,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
             "soft_tokens": args.soft_tokens,
             "lora_rank": args.lora_rank,
             "inject": args.inject,
+            "optimizer": args.optimizer,
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
             "output": str(args.output),
         }
@@ -292,7 +300,11 @@ def main(argv: list[str] | None = None) -> int:
     for stage in curriculum.stages:
         if stage.steps <= 0:
             continue
-        optimizer = torch.optim.AdamW(params, lr=stage.lr)
+        optimizer = (
+            torch.optim.AdamW(params, lr=stage.lr)
+            if args.optimizer == "adamw"
+            else build_torch_optimizer(args.optimizer, params, lr=stage.lr)
+        )
         before = eval_stage(stage.name)
         before_sel, before_extra = selection_metric(stage.name, before)
         print(json.dumps({
@@ -379,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
             "select_by": args.select_by,
             "greedy_limit": args.greedy_limit,
             "inject": args.inject,
+            "optimizer": args.optimizer,
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
         },
     }

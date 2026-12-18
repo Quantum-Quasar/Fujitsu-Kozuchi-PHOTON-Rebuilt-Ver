@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import AutoModelForCausalLM
 from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+from photon_adapter.frontier_optimizers import SUPPORTED_OPTIMIZERS, build_torch_optimizer
 
 
 class Hierarchy(nn.Module):
@@ -280,7 +281,7 @@ def evaluate_mtp(model,hierarchy,samples,batch_size=64,cached_teacher=None):
     return total_loss/total_count,total_acc/total_count
 
 
-def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
+def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device,optimizer_name="adamw"):
     train_samples=collect_mtp_samples(model,hierarchy,training,tail,device)
     val_samples=collect_mtp_samples(model,hierarchy,validation,tail,device)
     train_teacher=cache_mtp_teacher_logits(model,train_samples[2],train_samples[4])
@@ -294,7 +295,7 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device):
                   if k.startswith("mtp_")}
     mtp_steps_total=max(32,steps*4)
     mtp_lr=max(lr*10.0,3e-3)
-    optimizer=torch.optim.AdamW(mtp_params,lr=mtp_lr,weight_decay=0.0)
+    optimizer=build_torch_optimizer(optimizer_name,mtp_params,lr=mtp_lr,weight_decay=0.0)
     scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=mtp_steps_total,eta_min=0.1*mtp_lr)
     h,e,th,tid,mask=train_samples
     batch_size=min(64,len(h))
@@ -351,6 +352,9 @@ def train(args,source,source_sha,path):
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
     salience_heads=getattr(args,"salience_heads",None) or 1
     nonlinear_mlp=bool(getattr(args,"nonlinear_mlp",False))
+    optimizer_name=(getattr(args,"optimizer",None) or "adamw").strip().lower()
+    if optimizer_name not in SUPPORTED_OPTIMIZERS:
+        raise ValueError(f"invalid optimizer {optimizer_name!r}; choose from {', '.join(SUPPORTED_OPTIMIZERS)}")
     names=("chunk_size","prefix_tokens","rank","prompt_tail_tokens","training_steps")
     config=dict(zip(names,(args.chunk,args.prefix,args.rank,args.tail,args.steps),strict=True))
     if not (4<=args.chunk<=2048 and args.chunk%4==0 and 2<=args.prefix<=32 and
@@ -400,7 +404,7 @@ def train(args,source,source_sha,path):
         hierarchy.converter_gate.fill_(best_gain)
     teachers=teacher_targets(model,training,args.chunk,args.tail,device)
     base_params=[p for name,p in hierarchy.named_parameters() if not name.startswith("mtp_")]
-    optimizer=torch.optim.AdamW(base_params,lr=args.lr,weight_decay=0.0)
+    optimizer=build_torch_optimizer(optimizer_name,base_params,lr=args.lr,weight_decay=0.0)
     scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,T_max=args.steps,eta_min=0.1*args.lr)
     eval_every=max(1,args.steps//4)
     for index in range(args.steps):
@@ -424,8 +428,10 @@ def train(args,source,source_sha,path):
            "train_examples":len(training),"validation_examples":len(validation),"seed":42}
     if not np.isfinite(after):
         raise ValueError("non-finite held-out calibration metric")
+    if optimizer_name!="adamw":
+        audit["optimizer"]=optimizer_name
     if mtp_steps>0:
-        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device))
+        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device,optimizer_name=optimizer_name))
     for label,file in (("train",args.train),("validation",args.validation)):
         with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)
