@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_expected_polar_kv.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -607,7 +609,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false,
+                    const photon::kv::ExpectedPolarKvOptions & expected_polar_kv = {}) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -987,6 +990,26 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     if (teacher) {
         result["teacher_nll"] = teacher_nll;
         result["teacher_latent_rows_peak"] = teacher_latent_rows_peak;
+    }
+    if (expected_polar_kv.enable_expected_attention || expected_polar_kv.enable_polar_quant) {
+        json kv_hook = {
+            {"expected_attention_enabled", expected_polar_kv.enable_expected_attention},
+            {"polar_quant_enabled", expected_polar_kv.enable_polar_quant},
+            {"avx512", photon::kv::PolarQuantKV::has_avx512()},
+        };
+        if (expected_polar_kv.enable_expected_attention) {
+            kv_hook["expected_attention_cov_mode"] =
+                expected_polar_kv.expected_attention.cov_mode == photon::kv::CovarianceMode::Full
+                    ? "full" : "diagonal";
+            kv_hook["expected_attention_sink_tokens"] = expected_polar_kv.expected_attention.sink_tokens;
+        }
+        if (expected_polar_kv.enable_polar_quant) {
+            photon::kv::PolarQuantKV probe(expected_polar_kv.polar_quant);
+            kv_hook["polar_quant_bytes_per_token"] = probe.bytes_per_token();
+            kv_hook["polar_quant_metadata_bytes"] = probe.metadata_bytes();
+            kv_hook["polar_quant_compression_vs_fp16"] = probe.compression_ratio_vs_fp16();
+        }
+        result["expected_polar_kv"] = std::move(kv_hook);
     }
     return result;
 }
