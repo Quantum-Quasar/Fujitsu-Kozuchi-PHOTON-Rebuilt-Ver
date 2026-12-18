@@ -128,15 +128,15 @@ def response_ntp_and_kl_loss(model, conditioned, embeds, ids, response_start: in
     response_len = len(ids) - response_start
     student_inputs = torch.cat((conditioned, embeds[response_start:-1]), dim=0)
     student = model(inputs_embeds=student_inputs[None], use_cache=False).logits[0, -response_len:]
-    student_f32 = student.float()
-    ntp = F.cross_entropy(student_f32, ids[response_start:])
+    student_log_probs = F.log_softmax(student.float(), dim=-1)
+    ntp = F.nll_loss(student_log_probs, ids[response_start:])
     if teacher_log_probs is None:
         with torch.no_grad():
             teacher = model(inputs_embeds=embeds[:-1][None], use_cache=False).logits[0, response_start - 1:]
             teacher = teacher[:response_len]
             teacher_log_probs = F.log_softmax(teacher.float(), dim=-1)
     kl = F.kl_div(
-        F.log_softmax(student_f32, dim=-1),
+        student_log_probs,
         teacher_log_probs,
         log_target=True,
         reduction="batchmean",

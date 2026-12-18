@@ -20,6 +20,7 @@ class Hierarchy(nn.Module):
         self.mtp_steps=mtp_steps
         self.mtp_rank=mtp_rank or rank
         self.register_buffer("scale",torch.tensor(scale))
+        self._inv_salience_scale=1.0/(float(scale)*(width**.5))
         self.chunk_weights=nn.Parameter(torch.linspace(-.5,.5,chunk))
         sal_shape=(width,) if salience_heads==1 else (salience_heads,width)
         self.salience=nn.Parameter(torch.zeros(sal_shape))
@@ -44,16 +45,16 @@ class Hierarchy(nn.Module):
     def summarize(self,chunks,partial):
         chunks=chunks.float()
         if self.salience_heads==1:
-            logits=self.chunk_weights+chunks@self.salience/(self.scale*self.width**.5)
+            logits=self.chunk_weights+(chunks@self.salience)*self._inv_salience_scale
             if partial:
                 logits=logits.clone()
                 logits[0,:self.chunk-partial]=-torch.inf
-            mean=(logits.softmax(-1).unsqueeze(-1)*chunks).sum(-2)
+            mean=torch.bmm(logits.softmax(-1).unsqueeze(1),chunks).squeeze(1)
         else:
             # Multi-head split-pooling: each head scores tokens and pools its own embedding slice.
             h=self.salience_heads
             slice_w=self.width//h
-            scores=torch.einsum("ncd,hd->nhc",chunks,self.salience)/(self.scale*self.width**.5)
+            scores=torch.einsum("ncd,hd->nhc",chunks,self.salience)*self._inv_salience_scale
             logits=self.chunk_weights[None,None,:]+scores
             if partial:
                 logits=logits.clone()
@@ -78,10 +79,12 @@ class Hierarchy(nn.Module):
     def predict_mtp(self,hidden,token_emb):
         h=hidden.float()
         e=token_emb.float()
-        h_rms=h.square().mean(-1,keepdim=True).clamp_min(1e-12).sqrt()
-        z=torch.cat((h/h_rms,self.unit(e)),dim=-1)
-        out=self.mtp_up(F.silu(self.mtp_down(z)))
-        return h_rms.unsqueeze(-2)*out.reshape(*h.shape[:-1],self.mtp_steps,self.width)
+        h_inv_rms=h.square().mean(-1,keepdim=True).clamp_min(1e-12).rsqrt()
+        e_inv_rms=e.square().mean(-1,keepdim=True).clamp_min(1e-12).rsqrt()
+        w_h,w_e=self.mtp_down.weight.split(self.width,dim=-1)
+        pre=F.linear(h,w_h)*h_inv_rms+F.linear(e,w_e)*e_inv_rms
+        latent=F.silu(pre)*(1.0/h_inv_rms)
+        return self.mtp_up(latent).reshape(*h.shape[:-1],self.mtp_steps,self.width)
 
 
 def teacher_targets(model,rows,chunk,tail,device,max_cache_bytes=256<<20):
@@ -130,13 +133,15 @@ def nll(model,hierarchy,row,tail,device,teacher=None):
         count=min(len(ids)-position,room)
         inputs=torch.cat((local,current,embeddings[position:position+count-1]),dim=0)
         all_logits=model(inputs_embeds=inputs[None],use_cache=False).logits[0]
-        predictions=all_logits[-count:]
-        loss=loss+F.cross_entropy(predictions.float(),ids[position:position+count],reduction="sum")
         if teacher is not None:
-            student=all_logits[hierarchy.prefix-1:].float()
+            student_log_probs=F.log_softmax(all_logits[hierarchy.prefix-1:].float(),dim=-1)
+            loss=loss+F.nll_loss(student_log_probs[-count:],ids[position:position+count],reduction="sum")
             ref=teacher[archived-start_archived:position+count-start_archived].to(device=device,dtype=torch.float32)
-            kl=kl+F.kl_div(F.log_softmax(student,dim=-1),F.log_softmax(ref,dim=-1),log_target=True,reduction="sum")
-            kl_tokens+=student.shape[0]
+            kl=kl+F.kl_div(student_log_probs,F.log_softmax(ref,dim=-1),log_target=True,reduction="sum")
+            kl_tokens+=student_log_probs.shape[0]
+        else:
+            predictions=all_logits[-count:]
+            loss=loss+F.cross_entropy(predictions.float(),ids[position:position+count],reduction="sum")
         position+=count
         if position<len(ids):
             archived+=chunk
@@ -254,9 +259,10 @@ def mtp_batch_loss(model,hierarchy,h,e,target_h,target_ids,mask,cached_teacher=N
         else:
             t_flat=project_output_logits(model,target_h.reshape(-1,target_h.shape[-1])[valid])
     y_flat=target_ids.reshape(-1)[valid]
-    kl=F.kl_div(F.log_softmax(d_flat,dim=-1),F.log_softmax(t_flat,dim=-1),
+    d_log_probs=F.log_softmax(d_flat,dim=-1)
+    kl=F.kl_div(d_log_probs,F.log_softmax(t_flat,dim=-1),
                 log_target=True,reduction="batchmean")
-    ce=F.cross_entropy(d_flat,y_flat)
+    ce=F.nll_loss(d_log_probs,y_flat)
     with torch.no_grad():
         teacher_top1=t_flat.argmax(-1)
         acc=(d_flat.argmax(-1)==teacher_top1).float().mean().item()

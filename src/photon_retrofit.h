@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_algebraic_opt.h"
+
 class RetrofitHierarchy {
 public:
     using Row = std::vector<float>;
@@ -9,60 +11,90 @@ public:
         int width, chunk, prefix;
         Row start, chunk_down, chunk_up, converter_down, converter_up, pool_query;
         bool split_pooling;
+        Row pool_query_scaled = {};
 
         Row compress(const Rows & children) const {
             require(children.size() == static_cast<size_t>(chunk), "incomplete retrofit chunk");
-            Row input;
-            input.reserve(static_cast<size_t>(chunk) * width);
             for (const auto & child : children) {
                 require(child.size() == static_cast<size_t>(width), "invalid retrofit latent width");
-                input.insert(input.end(), child.begin(), child.end());
             }
-            Row result = project(chunk_up, project(chunk_down, input));
+            // Zero-copy block-partitioned chunk_down GEMV directly over children.
+            const int rank = static_cast<int>(chunk_down.size() / (static_cast<size_t>(chunk) * width));
+            const size_t row_stride = static_cast<size_t>(chunk) * width;
+            Row hidden(static_cast<size_t>(rank), 0.0f);
+            for (int r = 0; r < rank; ++r) {
+                const float * w_row = chunk_down.data() + static_cast<size_t>(r) * row_stride;
+                float acc = 0.0f;
+                for (int child = 0; child < chunk; ++child) {
+                    acc += photon_alg::dot_f32(
+                        w_row + static_cast<size_t>(child) * width, children[child].data(), width);
+                }
+                hidden[r] = acc;
+            }
+            Row result = project(chunk_up, hidden);
             if (!pool_query.empty()) {
-                const auto heads = static_cast<int>(pool_query.size() / width);
-                const auto scale = 1.0f / std::sqrt(static_cast<float>(width));
-                Row weights(chunk, 0.0f), scores(chunk);
-                for (int head = 0; head < heads; ++head) {
-                    for (int child = 0; child < chunk; ++child) {
-                        scores[child] = scale * std::inner_product(
-                            children[child].begin(), children[child].end(),
-                            pool_query.begin() + head * width, 0.0f);
+                const int heads = static_cast<int>(pool_query.size() / width);
+                const bool has_scaled = pool_query_scaled.size() == pool_query.size();
+                const float fallback_scale = has_scaled ? 1.0f : (1.0f / std::sqrt(static_cast<float>(width)));
+                const float * q_base = has_scaled ? pool_query_scaled.data() : pool_query.data();
+                if (split_pooling) {
+                    // Single-pass Milakov-Gimelshein online softmax + value fusion:
+                    // each child embedding is read once across all heads.
+                    const int slice_width = width / heads;
+                    Row acc(static_cast<size_t>(width), 0.0f);
+                    float head_m[8];
+                    float head_d[8];
+                    for (int head = 0; head < heads; ++head) {
+                        head_m[head] = -std::numeric_limits<float>::infinity();
+                        head_d[head] = 0.0f;
                     }
-                    const float maximum = *std::max_element(scores.begin(), scores.end());
-                    float normalizer = 0;
-                    for (auto & score : scores) {
-                        score = std::exp(score - maximum);
-                        normalizer += score;
-                    }
                     for (int child = 0; child < chunk; ++child) {
-                        if (split_pooling) {
-                            const int slice_width = width / heads;
-                            const float weight = scores[child] / normalizer;
-                            for (int column = head * slice_width; column < (head + 1) * slice_width; ++column) {
-                                result[column] += weight * children[child][column];
-                            }
-                        } else {
-                            weights[child] += scores[child] / (normalizer * heads);
+                        const float * c_ptr = children[child].data();
+                        for (int head = 0; head < heads; ++head) {
+                            const float score = fallback_scale * photon_alg::dot_f32(
+                                c_ptr, q_base + static_cast<size_t>(head) * width, width);
+                            photon_alg::online_softmax_update(
+                                score, c_ptr + head * slice_width, slice_width,
+                                head_m[head], head_d[head], acc.data() + head * slice_width);
                         }
                     }
-                }
-                if (split_pooling) {
+                    for (int head = 0; head < heads; ++head) {
+                        photon_alg::online_softmax_finalize_add(
+                            result.data() + head * slice_width, acc.data() + head * slice_width,
+                            slice_width, head_d[head]);
+                    }
                     return result;
                 }
-                for (int child = 0; child < chunk; ++child) {
-                    for (int column = 0; column < width; ++column) {
-                        result[column] += weights[child] * children[child][column];
+                // Non-split multi-head pooling: single-pass online softmax + value fusion per head.
+                // Algebraic identity: sum_c ((1/H) * sum_h p_{h,c}) x_c == (1/H) * sum_h (sum_c p_{h,c} x_c).
+                const float inv_heads = 1.0f / static_cast<float>(heads);
+                Row acc(static_cast<size_t>(width), 0.0f);
+                for (int head = 0; head < heads; ++head) {
+                    const float * q_head = q_base + static_cast<size_t>(head) * width;
+                    float m = -std::numeric_limits<float>::infinity();
+                    float d = 0.0f;
+                    std::fill(acc.begin(), acc.end(), 0.0f);
+                    for (int child = 0; child < chunk; ++child) {
+                        const float * c_ptr = children[child].data();
+                        const float score = fallback_scale * photon_alg::dot_f32(c_ptr, q_head, width);
+                        photon_alg::online_softmax_update(score, c_ptr, width, m, d, acc.data());
                     }
+                    photon_alg::online_softmax_finalize_add(
+                        result.data(), acc.data(), width, d, inv_heads);
                 }
                 return result;
             }
-            for (int column = 0; column < width; ++column) {
-                float sum = 0;
-                for (int row = 0; row < chunk; ++row) {
-                    sum += children[row][column];
+            // Row-major mean accumulation + hoisted 1/chunk reciprocal multiply.
+            Row sum(static_cast<size_t>(width), 0.0f);
+            for (int row = 0; row < chunk; ++row) {
+                const float * c_ptr = children[row].data();
+                for (int column = 0; column < width; ++column) {
+                    sum[column] += c_ptr[column];
                 }
-                result[column] += sum / chunk;
+            }
+            const float inv_chunk = 1.0f / static_cast<float>(chunk);
+            for (int column = 0; column < width; ++column) {
+                result[column] += sum[column] * inv_chunk;
             }
             return result;
         }
@@ -84,12 +116,9 @@ public:
 
     private:
         static Row project(const Row & matrix, const Row & input) {
-            Row output(matrix.size() / input.size());
-            for (size_t row = 0; row < output.size(); ++row) {
-                output[row] = std::inner_product(input.begin(), input.end(),
-                                                  matrix.begin() + row * input.size(), 0.0f);
-            }
-            return output;
+            const int in_cols = static_cast<int>(input.size());
+            const int out_rows = static_cast<int>(matrix.size() / input.size());
+            return photon_alg::gemv_f32(matrix.data(), out_rows, in_cols, input.data());
         }
     };
 
@@ -158,14 +187,18 @@ public:
             require(chunk >= 2 && chunk <= 512 && prefix >= 1 && prefix <= 32,
                     "unsupported retrofit chunk or prefix length");
             const auto name = "levels." + std::to_string(i) + ".";
+            Row pq = pool_heads && i == 0 ? read(name + "pool_query", width, pool_heads) : Row{};
+            Row pq_scaled = pq.empty() ? Row{}
+                : photon_alg::scale_matrix_copy(pq, 1.0f / std::sqrt(static_cast<float>(width)));
             levels.push_back({
                 width, chunk, prefix, read(name + "start", width),
                 read(name + "chunk_down.weight", chunk * width, rank),
                 read(name + "chunk_up.weight", rank, width),
                 learned_converter ? read(name + "converter_down.weight", width, rank) : Row{},
                 learned_converter ? read(name + "converter_up.weight", rank, prefix * width) : Row{},
-                pool_heads && i == 0 ? read(name + "pool_query", width, pool_heads) : Row{},
+                std::move(pq),
                 split_pooling && i == 0,
+                std::move(pq_scaled),
             });
         }
     }
@@ -177,16 +210,11 @@ public:
 
 static json retrofit_token_score(const std::vector<float> & scores, llama_token target) {
     require(target >= 0 && static_cast<size_t>(target) < scores.size(), "invalid study target token");
-    const auto best = std::max_element(scores.begin(), scores.end());
-    require(std::isfinite(*best) && std::isfinite(scores[target]), "non-finite study score");
-    double normalizer = 0;
-    int rank = 1;
-    for (const auto score : scores) {
-        normalizer += std::exp(static_cast<double>(score) - *best);
-        rank += score > scores[target];
-    }
-    return {{"argmax", best - scores.begin()}, {"rank", rank},
-            {"log_probability", static_cast<double>(scores[target]) - *best - std::log(normalizer)}};
+    const auto st = photon_alg::online_token_score_stats(
+        scores.data(), scores.size(), static_cast<size_t>(target));
+    require(std::isfinite(st.max_val) && std::isfinite(scores[target]), "non-finite study score");
+    return {{"argmax", static_cast<ptrdiff_t>(st.argmax)}, {"rank", st.rank},
+            {"log_probability", static_cast<double>(scores[target]) - st.logsumexp}};
 }
 
 static json generate_retrofit(const RetrofitHierarchy & hierarchy, Weights & weights, llama_model * model,

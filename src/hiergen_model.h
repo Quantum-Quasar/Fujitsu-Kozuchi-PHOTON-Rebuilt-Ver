@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_algebraic_opt.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -105,6 +107,17 @@ public:
             log_chunk_weights[i] = std::log(std::max(chunk_weights[i], 1.0e-20f));
         }
         salience_scale = scale * std::sqrt(static_cast<float>(width));
+        // Offline algebraic constant folding (exact identities):
+        //   - Fold 1 / group_size into chunk_down: W_down @ (sum / g) == (W_down / g) @ sum
+        //   - Fold 1 / salience_scale into salience: <s, x> / sigma == <s / sigma, x>
+        //   - Fold static embedding scale into converter_up and converter_bias.
+        const int group_size = chunk / groups;
+        chunk_down_scaled = photon_alg::scale_matrix_copy(chunk_down, 1.0f / static_cast<float>(group_size));
+        if (!salience.empty()) {
+            salience_scaled = photon_alg::scale_matrix_copy(salience, 1.0f / salience_scale);
+        }
+        converter_up_scaled = photon_alg::scale_matrix_copy(converter_up, scale);
+        converter_bias_scaled = photon_alg::scale_matrix_copy(converter_bias, scale);
         const auto any_nz = [](const std::vector<float> & v) {
             return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
         };
@@ -116,49 +129,51 @@ public:
         require(count > 0 && count <= chunk, "invalid learned PHOTON input chunk");
         const int pad = chunk - count;
         const int group_size = chunk / groups;
-        std::vector<float> pooled(static_cast<size_t>(groups) * width, 0.0f);
-        std::vector<float> flat_rows(static_cast<size_t>(count) * width);
-        for (int i = 0; i < count; ++i) {
-            float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-            weights.normalized_embedding_into(tokens[i], row);
-            float * group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
-            for (int j = 0; j < width; ++j) {
-                group[j] += row[j] / group_size;
-            }
-        }
-        const bool has_salience = !salience.empty();
+        const bool has_salience = !salience_scaled.empty();
         const int heads = has_salience ? salience_heads : 1;
         const int slice = width / heads;
-        std::vector<float> logits(count), mean(width, 0.0f);
+
+        // Single-pass streaming fusion:
+        //   1. Keeps one L1-resident row buffer instead of allocating count*width.
+        //   2. Accumulates group sums directly (1/group_size pre-folded in chunk_down_scaled).
+        //   3. Runs exact Milakov-Gimelshein online softmax + value fusion per head in 1 pass.
+        std::vector<float> pooled(static_cast<size_t>(groups) * width, 0.0f);
+        std::vector<float> row(static_cast<size_t>(width));
+        std::vector<float> mean(static_cast<size_t>(width), 0.0f);
+        float head_m[8];
+        float head_d[8];
         for (int h = 0; h < heads; ++h) {
-            const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
-            float maximum = -std::numeric_limits<float>::infinity();
-            for (int i = 0; i < count; ++i) {
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-                const float dot = sal ? std::inner_product(sal, sal + width, row, 0.0f) : 0.0f;
-                logits[i] = log_chunk_weights[pad + i] + dot / salience_scale;
-                maximum = std::max(maximum, logits[i]);
+            head_m[h] = -std::numeric_limits<float>::infinity();
+            head_d[h] = 0.0f;
+        }
+        for (int i = 0; i < count; ++i) {
+            weights.normalized_embedding_into(tokens[i], row.data());
+            float * group = pooled.data() + static_cast<size_t>((pad + i) / group_size) * width;
+            for (int j = 0; j < width; ++j) {
+                group[j] += row[j];
             }
-            float sum = 0.0f;
-            for (int i = 0; i < count; ++i) {
-                const float weight = std::exp(logits[i] - maximum);
-                sum += weight;
-                const float * row = flat_rows.data() + static_cast<size_t>(i) * width;
-                for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                    mean[j] += row[j] * weight;
-                }
-            }
-            for (int j = h * slice; j < (h + 1) * slice; ++j) {
-                mean[j] /= sum;
+            const float base_logit = log_chunk_weights[pad + i];
+            for (int h = 0; h < heads; ++h) {
+                const float dot = has_salience
+                    ? photon_alg::dot_f32(salience_scaled.data() + static_cast<size_t>(h) * width,
+                                          row.data(), width)
+                    : 0.0f;
+                const float logit = base_logit + dot;
+                photon_alg::online_softmax_update(
+                    logit, row.data() + h * slice, slice,
+                    head_m[h], head_d[h], mean.data() + h * slice);
             }
         }
-        auto hidden = multiply(chunk_down, pooled);
+        for (int h = 0; h < heads; ++h) {
+            photon_alg::online_softmax_finalize_scale(mean.data() + h * slice, slice, head_d[h]);
+        }
+        auto hidden = photon_alg::gemv_f32(chunk_down_scaled.data(), rank, groups * width, pooled.data());
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto delta = multiply(chunk_up, hidden);
+        const auto delta = photon_alg::gemv_f32(chunk_up.data(), width, rank, hidden.data());
         for (int i = 0; i < width; ++i) {
             mean[i] += delta[i];
         }
@@ -166,19 +181,30 @@ public:
     }
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
-        parent = normalize(std::move(parent), 1.0f);
-        auto hidden = multiply(converter_down, parent);
+        // Exact RMSNorm scalar pulling + offline scale folding:
+        //   hidden = inv_rms * (converter_down @ parent)
+        //   rows[i][j] = (scale * inv_rms * parent[j]) * gate[i,j]
+        //                + (converter_up_scaled @ act(hidden))[i,j] + converter_bias_scaled[i,j]
+        const float inv_rms = photon_alg::rms_inv_f32(parent.data(), width);
+        auto hidden = photon_alg::gemv_scaled_f32(converter_down.data(), rank, width, parent.data(), inv_rms);
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto expanded = multiply(converter_up, hidden);
+        const auto expanded = photon_alg::gemv_f32(converter_up_scaled.data(), prefix * width, rank, hidden.data());
+        const float p_scale = scale * inv_rms;
+        for (int j = 0; j < width; ++j) {
+            parent[j] *= p_scale;
+        }
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
+            const float * gate_row = converter_gate.data() + static_cast<size_t>(i) * width;
+            const float * exp_row = expanded.data() + static_cast<size_t>(i) * width;
+            const float * bias_row = converter_bias_scaled.data() + static_cast<size_t>(i) * width;
+            float * out_row = rows[i].data();
             for (int j = 0; j < width; ++j) {
-                const int k = i * width + j;
-                rows[i][j] = scale * (parent[j] * converter_gate[k] + expanded[k] + converter_bias[k]);
+                out_row[j] = parent[j] * gate_row[j] + exp_row[j] + bias_row[j];
             }
         }
         return rows;
@@ -199,24 +225,22 @@ public:
         require(static_cast<int>(hidden.size()) == width &&
                     static_cast<int>(token_emb.size()) == width,
                 "invalid MTP input state width");
-        const float hidden_rms = std::max(rms(hidden), 1.0e-6f);
-        const float emb_rms = std::max(rms(token_emb), 1.0e-6f);
-        std::vector<float> input(static_cast<size_t>(2) * width);
-        for (int i = 0; i < width; ++i) {
-            input[i] = hidden[i] / hidden_rms;
-            input[width + i] = token_emb[i] / emb_rms;
+        // Block-partitioned RMSNorm scalar pulling + output scale hoisting:
+        //   latent[r] = hidden_rms * silu(inv_h * <W_h[r], h> + inv_e * <W_e[r], e>)
+        //   states = mtp_up @ latent
+        // Eliminates the 2*width temporary input buffer, 2*width divisions, and
+        // (steps * width - mtp_rank) post-GEMV multiplications by hidden_rms.
+        const auto [hidden_rms, inv_h] = photon_alg::rms_and_inv_f32(hidden.data(), width);
+        const float inv_e = photon_alg::rms_inv_f32(token_emb.data(), width);
+        std::vector<float> latent(static_cast<size_t>(mtp_rank));
+        const size_t stride = static_cast<size_t>(2) * width;
+        for (int r = 0; r < mtp_rank; ++r) {
+            const float * w_row = mtp_down.data() + static_cast<size_t>(r) * stride;
+            const float pre = inv_h * photon_alg::dot_f32(w_row, hidden.data(), width) +
+                              inv_e * photon_alg::dot_f32(w_row + width, token_emb.data(), width);
+            latent[r] = hidden_rms * silu(pre);
         }
-        auto latent = multiply(mtp_down, input);
-        for (float & value : latent) {
-            value = silu(value);
-        }
-        std::vector<float> states(static_cast<size_t>(steps) * width);
-        for (int row = 0; row < steps * width; ++row) {
-            states[row] = hidden_rms * std::inner_product(
-                latent.begin(), latent.end(),
-                mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
-        }
-        return states;
+        return photon_alg::gemv_f32(mtp_up.data(), steps * width, mtp_rank, latent.data());
     }
 
     int chunk = 0;
@@ -258,8 +282,10 @@ private:
     float scale = 0.0f;
     float salience_scale = 1.0f;
     bool learned_converter = false;
-    std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
-    std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
+    std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_down_scaled, chunk_up;
+    std::vector<float> salience, salience_scaled;
+    std::vector<float> converter_down, converter_up, converter_up_scaled, converter_gate;
+    std::vector<float> converter_bias, converter_bias_scaled;
     std::vector<float> mtp_down, mtp_up;
 };
 
@@ -753,10 +779,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 token = teacher->at(i);
                 const auto logits = local.logits(vocabulary);
                 require(token >= 0 && token < vocabulary, "invalid teacher token");
-                const double peak = *std::max_element(logits.begin(), logits.end());
-                const double mass = std::accumulate(logits.begin(), logits.end(), 0.0,
-                    [peak](double sum, float logit) { return sum + std::exp(double(logit) - peak); });
-                teacher_nll += peak + std::log(mass) - logits[token];
+                teacher_nll += photon_alg::online_logsumexp_f32_to_f64(logits.data(), logits.size()) -
+                               static_cast<double>(logits[token]);
             } else {
                 token = response.sample(local, sampler, vocabulary);
             }
