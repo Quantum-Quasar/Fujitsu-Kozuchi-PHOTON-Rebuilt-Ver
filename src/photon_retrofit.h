@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_sage_moba_attn.h"
+
 class RetrofitHierarchy {
 public:
     using Row = std::vector<float>;
@@ -9,6 +11,7 @@ public:
         int width, chunk, prefix;
         Row start, chunk_down, chunk_up, converter_down, converter_up, pool_query;
         bool split_pooling;
+        photon_attn::AttentionConfig attn_config{};
 
         Row compress(const Rows & children) const {
             require(children.size() == static_cast<size_t>(chunk), "incomplete retrofit chunk");
@@ -22,6 +25,67 @@ public:
             if (!pool_query.empty()) {
                 const auto heads = static_cast<int>(pool_query.size() / width);
                 const auto scale = 1.0f / std::sqrt(static_cast<float>(width));
+                if (attn_config.mode != photon_attn::AttentionMode::DefaultFP32) {
+                    const bool use_nsa = attn_config.mode == photon_attn::AttentionMode::NsaMoba &&
+                                         chunk >= attn_config.nsa_min_seq_len;
+                    const float inv_heads = 1.0f / static_cast<float>(heads);
+                    if (use_nsa) {
+                        const auto idx = photon_attn::NsaMobaBlockAttention::build_index(
+                            input.data(), input.data(), chunk, width, width,
+                            attn_config.kv_block_size, true, attn_config.smooth_k, width);
+                        const photon_attn::NsaMobaBlockAttention::BranchGates gates{
+                            attn_config.gate_cmp, attn_config.gate_slc, attn_config.gate_win};
+                        Row head_out(static_cast<size_t>(width), 0.0f);
+                        for (int head = 0; head < heads; ++head) {
+                            const float * q_ptr = pool_query.data() + static_cast<size_t>(head) * width;
+                            if (attn_config.moba_unified_sparse) {
+                                photon_attn::NsaMobaBlockAttention::attend_moba(
+                                    q_ptr, idx, input.data(), input.data(), scale,
+                                    attn_config.nsa_top_k_blocks, attn_config.nsa_window_size,
+                                    head_out.data());
+                            } else {
+                                photon_attn::NsaMobaBlockAttention::attend_nsa(
+                                    q_ptr, idx, input.data(), input.data(), scale,
+                                    attn_config.nsa_top_k_blocks, attn_config.nsa_window_size,
+                                    gates, head_out.data());
+                            }
+                            if (split_pooling) {
+                                const int slice_width = width / heads;
+                                for (int col = head * slice_width; col < (head + 1) * slice_width; ++col) {
+                                    result[col] += head_out[col];
+                                }
+                            } else {
+                                for (int col = 0; col < width; ++col) {
+                                    result[col] += inv_heads * head_out[col];
+                                }
+                            }
+                        }
+                    } else {
+                        const auto k_cache = photon_attn::SmoothKInt8Attention::quantize_keys(
+                            input.data(), chunk, width, attn_config.kv_block_size, attn_config.smooth_k);
+                        Row head_out(static_cast<size_t>(split_pooling ? (width / heads) : width), 0.0f);
+                        for (int head = 0; head < heads; ++head) {
+                            const float * q_ptr = pool_query.data() + static_cast<size_t>(head) * width;
+                            if (split_pooling) {
+                                const int slice_width = width / heads;
+                                photon_attn::SmoothKInt8Attention::attend_cached(
+                                    q_ptr, k_cache, input.data() + head * slice_width,
+                                    slice_width, scale, head_out.data(), nullptr, width);
+                                for (int col = 0; col < slice_width; ++col) {
+                                    result[head * slice_width + col] += head_out[col];
+                                }
+                            } else {
+                                photon_attn::SmoothKInt8Attention::attend_cached(
+                                    q_ptr, k_cache, input.data(), width, scale,
+                                    head_out.data(), nullptr, width);
+                                for (int col = 0; col < width; ++col) {
+                                    result[col] += inv_heads * head_out[col];
+                                }
+                            }
+                        }
+                    }
+                    return result;
+                }
                 Row weights(chunk, 0.0f), scores(chunk);
                 for (int head = 0; head < heads; ++head) {
                     for (int child = 0; child < chunk; ++child) {
@@ -166,6 +230,7 @@ public:
                 learned_converter ? read(name + "converter_up.weight", rank, prefix * width) : Row{},
                 pool_heads && i == 0 ? read(name + "pool_query", width, pool_heads) : Row{},
                 split_pooling && i == 0,
+                {},
             });
         }
     }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_sage_moba_attn.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -130,7 +132,45 @@ public:
         const int heads = has_salience ? salience_heads : 1;
         const int slice = width / heads;
         std::vector<float> logits(count), mean(width, 0.0f);
-        for (int h = 0; h < heads; ++h) {
+        if (has_salience && attn_config.mode != photon_attn::AttentionMode::DefaultFP32) {
+            const float inv_sal_scale = 1.0f / salience_scale;
+            const float * bias_ptr = log_chunk_weights.data() + pad;
+            const bool use_nsa = attn_config.mode == photon_attn::AttentionMode::NsaMoba &&
+                                 count >= attn_config.nsa_min_seq_len;
+            if (use_nsa) {
+                const auto idx = photon_attn::NsaMobaBlockAttention::build_index(
+                    flat_rows.data(), flat_rows.data(), count, width, width,
+                    attn_config.kv_block_size, true, attn_config.smooth_k, width);
+                const photon_attn::NsaMobaBlockAttention::BranchGates gates{
+                    attn_config.gate_cmp, attn_config.gate_slc, attn_config.gate_win};
+                std::vector<float> head_out(static_cast<size_t>(width), 0.0f);
+                for (int h = 0; h < heads; ++h) {
+                    const float * sal = salience.data() + static_cast<size_t>(h) * width;
+                    if (attn_config.moba_unified_sparse) {
+                        photon_attn::NsaMobaBlockAttention::attend_moba(
+                            sal, idx, flat_rows.data(), flat_rows.data(), inv_sal_scale,
+                            attn_config.nsa_top_k_blocks, attn_config.nsa_window_size,
+                            head_out.data(), bias_ptr);
+                    } else {
+                        photon_attn::NsaMobaBlockAttention::attend_nsa(
+                            sal, idx, flat_rows.data(), flat_rows.data(), inv_sal_scale,
+                            attn_config.nsa_top_k_blocks, attn_config.nsa_window_size,
+                            gates, head_out.data(), nullptr, bias_ptr);
+                    }
+                    std::copy(head_out.begin() + h * slice, head_out.begin() + (h + 1) * slice,
+                              mean.begin() + h * slice);
+                }
+            } else {
+                const auto k_cache = photon_attn::SmoothKInt8Attention::quantize_keys(
+                    flat_rows.data(), count, width, attn_config.kv_block_size, attn_config.smooth_k);
+                for (int h = 0; h < heads; ++h) {
+                    const float * sal = salience.data() + static_cast<size_t>(h) * width;
+                    photon_attn::SmoothKInt8Attention::attend_cached(
+                        sal, k_cache, flat_rows.data() + h * slice, slice, inv_sal_scale,
+                        mean.data() + h * slice, bias_ptr, width);
+                }
+            }
+        } else for (int h = 0; h < heads; ++h) {
             const float * sal = has_salience ? salience.data() + static_cast<size_t>(h) * width : nullptr;
             float maximum = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < count; ++i) {
@@ -227,6 +267,7 @@ public:
     int active_turn_tokens = 0;
     int mtp_steps = 0;
     int mtp_rank = 0;
+    photon_attn::AttentionConfig attn_config{};
 
 private:
     static float silu(float x) {
