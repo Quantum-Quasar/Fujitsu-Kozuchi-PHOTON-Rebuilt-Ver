@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_e8_trellis_vq.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -152,13 +154,13 @@ public:
                 mean[j] /= sum;
             }
         }
-        auto hidden = multiply(chunk_down, pooled);
+        auto hidden = multiply_opt(chunk_down, vq_e8_chunk_down, vq_tr_chunk_down, pooled);
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto delta = multiply(chunk_up, hidden);
+        const auto delta = multiply_opt(chunk_up, vq_e8_chunk_up, vq_tr_chunk_up, hidden);
         for (int i = 0; i < width; ++i) {
             mean[i] += delta[i];
         }
@@ -167,13 +169,13 @@ public:
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
-        auto hidden = multiply(converter_down, parent);
+        auto hidden = multiply_opt(converter_down, vq_e8_conv_down, vq_tr_conv_down, parent);
         if (nonlinear_mlp) {
             for (float & v : hidden) {
                 v = silu(v);
             }
         }
-        const auto expanded = multiply(converter_up, hidden);
+        const auto expanded = multiply_opt(converter_up, vq_e8_conv_up, vq_tr_conv_up, hidden);
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
@@ -206,15 +208,22 @@ public:
             input[i] = hidden[i] / hidden_rms;
             input[width + i] = token_emb[i] / emb_rms;
         }
-        auto latent = multiply(mtp_down, input);
+        auto latent = multiply_opt(mtp_down, vq_e8_mtp_down, vq_tr_mtp_down, input);
         for (float & value : latent) {
             value = silu(value);
         }
         std::vector<float> states(static_cast<size_t>(steps) * width);
-        for (int row = 0; row < steps * width; ++row) {
-            states[row] = hidden_rms * std::inner_product(
-                latent.begin(), latent.end(),
-                mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
+        if (vq_mode != VqMode::None) {
+            const auto full = multiply_opt(mtp_up, vq_e8_mtp_up, vq_tr_mtp_up, latent);
+            for (int row = 0; row < steps * width; ++row) {
+                states[row] = hidden_rms * full[row];
+            }
+        } else {
+            for (int row = 0; row < steps * width; ++row) {
+                states[row] = hidden_rms * std::inner_product(
+                    latent.begin(), latent.end(),
+                    mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
+            }
         }
         return states;
     }
@@ -225,6 +234,69 @@ public:
     int retrieval_tokens = 0;
     int tool_context_tokens = 0;
     int active_turn_tokens = 0;
+    enum class VqMode {
+        None = 0,
+        E8Lattice = 1,
+        Trellis2Bit = 2,
+    };
+
+    // Opt-in 2-bit E8-lattice (QuIP# E8P) or lookup-free bitshift trellis (QTIP)
+    // quantization for LearnedHierarchy linear projections. Default is VqMode::None (FP32).
+    void enable_vq(VqMode mode, bool use_hadamard = true, uint64_t seed = 0x50484F544F4E4538ULL) {
+        if (mode == VqMode::None) {
+            disable_vq();
+            return;
+        }
+        disable_vq();
+        vq_mode = mode;
+        const int chunk_in = groups * width;
+        if (mode == VqMode::E8Lattice) {
+            vq_e8_chunk_down = photon::vq::E8LatticeMatrix::quantize(chunk_down.data(), rank, chunk_in, use_hadamard, seed ^ 1ULL);
+            vq_e8_chunk_up = photon::vq::E8LatticeMatrix::quantize(chunk_up.data(), width, rank, use_hadamard, seed ^ 2ULL);
+            vq_e8_conv_down = photon::vq::E8LatticeMatrix::quantize(converter_down.data(), rank, width, use_hadamard, seed ^ 3ULL);
+            vq_e8_conv_up = photon::vq::E8LatticeMatrix::quantize(converter_up.data(), prefix * width, rank, use_hadamard, seed ^ 4ULL);
+            if (mtp_steps > 0) {
+                vq_e8_mtp_down = photon::vq::E8LatticeMatrix::quantize(mtp_down.data(), mtp_rank, 2 * width, use_hadamard, seed ^ 5ULL);
+                vq_e8_mtp_up = photon::vq::E8LatticeMatrix::quantize(mtp_up.data(), mtp_steps * width, mtp_rank, use_hadamard, seed ^ 6ULL);
+            }
+        } else if (mode == VqMode::Trellis2Bit) {
+            vq_tr_chunk_down = photon::vq::Trellis2BitMatrix::quantize(chunk_down.data(), rank, chunk_in, use_hadamard, seed ^ 1ULL);
+            vq_tr_chunk_up = photon::vq::Trellis2BitMatrix::quantize(chunk_up.data(), width, rank, use_hadamard, seed ^ 2ULL);
+            vq_tr_conv_down = photon::vq::Trellis2BitMatrix::quantize(converter_down.data(), rank, width, use_hadamard, seed ^ 3ULL);
+            vq_tr_conv_up = photon::vq::Trellis2BitMatrix::quantize(converter_up.data(), prefix * width, rank, use_hadamard, seed ^ 4ULL);
+            if (mtp_steps > 0) {
+                vq_tr_mtp_down = photon::vq::Trellis2BitMatrix::quantize(mtp_down.data(), mtp_rank, 2 * width, use_hadamard, seed ^ 5ULL);
+                vq_tr_mtp_up = photon::vq::Trellis2BitMatrix::quantize(mtp_up.data(), mtp_steps * width, mtp_rank, use_hadamard, seed ^ 6ULL);
+            }
+        }
+    }
+
+    void disable_vq() {
+        vq_mode = VqMode::None;
+        vq_e8_chunk_down = {}; vq_e8_chunk_up = {};
+        vq_e8_conv_down = {}; vq_e8_conv_up = {};
+        vq_e8_mtp_down = {}; vq_e8_mtp_up = {};
+        vq_tr_chunk_down = {}; vq_tr_chunk_up = {};
+        vq_tr_conv_down = {}; vq_tr_conv_up = {};
+        vq_tr_mtp_down = {}; vq_tr_mtp_up = {};
+    }
+
+    VqMode active_vq_mode() const { return vq_mode; }
+
+    size_t vq_weight_bytes() const {
+        if (vq_mode == VqMode::E8Lattice) {
+            return vq_e8_chunk_down.weight_bytes() + vq_e8_chunk_up.weight_bytes() +
+                   vq_e8_conv_down.weight_bytes() + vq_e8_conv_up.weight_bytes() +
+                   vq_e8_mtp_down.weight_bytes() + vq_e8_mtp_up.weight_bytes();
+        }
+        if (vq_mode == VqMode::Trellis2Bit) {
+            return vq_tr_chunk_down.weight_bytes() + vq_tr_chunk_up.weight_bytes() +
+                   vq_tr_conv_down.weight_bytes() + vq_tr_conv_up.weight_bytes() +
+                   vq_tr_mtp_down.weight_bytes() + vq_tr_mtp_up.weight_bytes();
+        }
+        return 0;
+    }
+
     int mtp_steps = 0;
     int mtp_rank = 0;
 
@@ -260,7 +332,27 @@ private:
     bool learned_converter = false;
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
+    std::vector<float> multiply_opt(const std::vector<float> & fp32_mat,
+                                    const photon::vq::E8LatticeMatrix & e8_mat,
+                                    const photon::vq::Trellis2BitMatrix & tr_mat,
+                                    const std::vector<float> & input) const {
+        if (vq_mode == VqMode::E8Lattice && !e8_mat.empty()) {
+            return e8_mat.gemv(input);
+        }
+        if (vq_mode == VqMode::Trellis2Bit && !tr_mat.empty()) {
+            return tr_mat.gemv(input);
+        }
+        return multiply(fp32_mat, input);
+    }
+
     std::vector<float> mtp_down, mtp_up;
+    VqMode vq_mode = VqMode::None;
+    photon::vq::E8LatticeMatrix vq_e8_chunk_down, vq_e8_chunk_up;
+    photon::vq::E8LatticeMatrix vq_e8_conv_down, vq_e8_conv_up;
+    photon::vq::E8LatticeMatrix vq_e8_mtp_down, vq_e8_mtp_up;
+    photon::vq::Trellis2BitMatrix vq_tr_chunk_down, vq_tr_chunk_up;
+    photon::vq::Trellis2BitMatrix vq_tr_conv_down, vq_tr_conv_up;
+    photon::vq::Trellis2BitMatrix vq_tr_mtp_down, vq_tr_mtp_up;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
