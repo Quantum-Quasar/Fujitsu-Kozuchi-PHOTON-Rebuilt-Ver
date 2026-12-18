@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_sequoia_triforce.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -599,6 +601,56 @@ static llama_token sample_residual(const std::vector<double> & target,
     return sample_categorical(residual, rng);
 }
 
+// Opt-in Sequoia DP tree + TriForce 3-level coarse-KV self-speculation planner.
+static json photon_plan_sequoia_triforce(const LearnedHierarchy & hierarchy,
+                                         int context_length,
+                                         const photon_spec::SequoiaTriForceConfig & config) {
+    photon_spec::SequoiaTreeOptimizer optimizer(
+        config.positional_accept_probs,
+        std::clamp(config.tree_budget, 1, photon_spec::SequoiaTreeOptimizer::kMaxBudget),
+        std::clamp(config.tree_max_depth, 0, photon_spec::SequoiaTreeOptimizer::kMaxDepth));
+    const auto tree = config.verify_latency_ms.size() >= 2
+        ? optimizer.optimize_hardware_aware(config.verify_latency_ms,
+                                            config.tree_max_depth,
+                                            config.draft_step_latency_ms)
+        : optimizer.optimize_for_budget(config.tree_budget, config.tree_max_depth);
+
+    photon_spec::TriForceConfig tf_cfg = config.triforce;
+    const int derived_coarse = hierarchy.chunk + hierarchy.prefix + hierarchy.retrieval_tokens;
+    if (derived_coarse > 0) {
+        tf_cfg.coarse_kv_budget = derived_coarse;
+    }
+    if (hierarchy.mtp_steps > 0) {
+        tf_cfg.max_micro_stride = std::min(tf_cfg.max_micro_stride, hierarchy.mtp_steps);
+    }
+    photon_spec::TriForceCoarseDraftController controller(tf_cfg);
+    const auto stride_plan = controller.optimize_stride(std::max(1, context_length));
+
+    return {
+        {"enabled", true},
+        {"without_replacement_verify", config.use_without_replacement_verify},
+        {"sequoia_tree", {
+            {"budget", tree.budget},
+            {"max_depth", tree.max_depth},
+            {"expected_tokens", tree.expected_tokens},
+            {"verify_latency_ms", tree.verify_latency_ms},
+            {"throughput_tps", tree.throughput_tps},
+            {"parent", tree.parent},
+            {"sibling_rank", tree.sibling_rank},
+        }},
+        {"triforce", {
+            {"context_length", stride_plan.context_length},
+            {"coarse_kv_budget", tf_cfg.coarse_kv_budget},
+            {"optimal_micro_stride", stride_plan.optimal_micro_stride},
+            {"optimal_stride", stride_plan.optimal_stride},
+            {"expected_accepted_l1", stride_plan.expected_accepted_l1},
+            {"ar_tps", stride_plan.ar_tps},
+            {"triforce_tps", stride_plan.triforce_tps},
+            {"speedup", stride_plan.speedup},
+        }},
+    };
+}
+
 static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama_model * model,
                     const std::vector<llama_token> & prompt, int budget, int threads,
                     llama_sampler * sampler, const TextBoundary & boundary,
@@ -607,7 +659,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false,
+                    const photon_spec::SequoiaTriForceConfig * spec_config = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -897,13 +950,20 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                 if (stochastic) {
                     const auto p = softmax_top_p(target_logits[j], sampling.temperature, sampling.top_p);
                     const auto & q = draft_probs[j];
-                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
-                    if (q[draft_tok] > 0.0 && u * q[draft_tok] <= p[draft_tok]) {
-                        verified_tok = draft_tok;
-                        match = true;
+                    if (spec_config && spec_config->enabled && spec_config->use_without_replacement_verify) {
+                        const auto step = photon_spec::SequoiaWithoutReplacementVerifier::verify_siblings_without_replacement(
+                            p, q, {static_cast<int32_t>(draft_tok)}, rng);
+                        verified_tok = static_cast<llama_token>(step.output_token);
+                        match = (step.accepted_child_index >= 0);
                     } else {
-                        verified_tok = sample_residual(p, q, rng);
-                        match = false;
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                        if (q[draft_tok] > 0.0 && u * q[draft_tok] <= p[draft_tok]) {
+                            verified_tok = draft_tok;
+                            match = true;
+                        } else {
+                            verified_tok = sample_residual(p, q, rng);
+                            match = false;
+                        }
                     }
                 } else {
                     verified_tok = greedy_argmax(target_logits[j]);
@@ -987,6 +1047,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     if (teacher) {
         result["teacher_nll"] = teacher_nll;
         result["teacher_latent_rows_peak"] = teacher_latent_rows_peak;
+    }
+    if (spec_config && spec_config->enabled) {
+        result["sequoia_triforce"] = photon_plan_sequoia_triforce(hierarchy, length, *spec_config);
     }
     return result;
 }
