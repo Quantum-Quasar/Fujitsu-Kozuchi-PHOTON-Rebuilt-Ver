@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_fast_matmul.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -219,6 +221,113 @@ public:
         return states;
     }
 
+    // Opt-in offline basis pre-transformation (Karstadt-Schwartz psi(W)) for
+    // static PHOTON projection weights. Default is off; existing behavior is unchanged.
+    void enable_fast_batched_matmul(int ks_depth = -1, size_t leaf_threshold = 128) {
+        using KS = photon::fast_matmul::KarstadtSchwartzMatrix;
+        ks_chunk_down_ = KS::from_row_major_transposed(
+            chunk_down.data(), static_cast<size_t>(rank), static_cast<size_t>(groups) * width,
+            ks_depth, leaf_threshold);
+        ks_chunk_up_ = KS::from_row_major_transposed(
+            chunk_up.data(), static_cast<size_t>(width), static_cast<size_t>(rank),
+            ks_depth, leaf_threshold);
+        ks_converter_down_ = KS::from_row_major_transposed(
+            converter_down.data(), static_cast<size_t>(rank), static_cast<size_t>(width),
+            ks_depth, leaf_threshold);
+        ks_converter_up_ = KS::from_row_major_transposed(
+            converter_up.data(), static_cast<size_t>(prefix) * width, static_cast<size_t>(rank),
+            ks_depth, leaf_threshold);
+        if (has_mtp()) {
+            ks_mtp_down_ = KS::from_row_major_transposed(
+                mtp_down.data(), static_cast<size_t>(mtp_rank), static_cast<size_t>(2) * width,
+                ks_depth, leaf_threshold);
+            ks_mtp_up_ = KS::from_row_major_transposed(
+                mtp_up.data(), static_cast<size_t>(mtp_steps) * width, static_cast<size_t>(mtp_rank),
+                ks_depth, leaf_threshold);
+        }
+        fast_matmul_enabled_ = true;
+    }
+
+    bool fast_batched_matmul_enabled() const noexcept {
+        return fast_matmul_enabled_;
+    }
+
+    // Opt-in batched chunk MLP projection:
+    //   pooled_batch[batch_size x (groups * width)] -> delta_batch[batch_size x width].
+    // Uses pre-transformed Karstadt-Schwartz GEMM when enabled, or scalar fallback.
+    std::vector<float> project_chunk_batch(const float * pooled_batch, size_t batch_size) const {
+        const size_t in_dim = static_cast<size_t>(groups) * width;
+        const size_t r_dim = static_cast<size_t>(rank);
+        const size_t out_dim = static_cast<size_t>(width);
+        std::vector<float> hidden(batch_size * r_dim);
+        std::vector<float> delta(batch_size * out_dim);
+        if (batch_size == 0) {
+            return delta;
+        }
+        if (fast_matmul_enabled_) {
+            ks_chunk_down_.gemm(pooled_batch, in_dim, hidden.data(), r_dim, batch_size, ks_ws_);
+            if (nonlinear_mlp) {
+                for (float & v : hidden) v = silu(v);
+            }
+            ks_chunk_up_.gemm(hidden.data(), r_dim, delta.data(), out_dim, batch_size, ks_ws_);
+            return delta;
+        }
+        for (size_t b = 0; b < batch_size; ++b) {
+            const float * x = pooled_batch + b * in_dim;
+            float * h = hidden.data() + b * r_dim;
+            for (size_t i = 0; i < r_dim; ++i) {
+                float acc = std::inner_product(x, x + in_dim, chunk_down.begin() + i * in_dim, 0.0f);
+                h[i] = nonlinear_mlp ? silu(acc) : acc;
+            }
+            float * y = delta.data() + b * out_dim;
+            for (size_t i = 0; i < out_dim; ++i) {
+                y[i] = std::inner_product(h, h + r_dim, chunk_up.begin() + i * r_dim, 0.0f);
+            }
+        }
+        return delta;
+    }
+
+    // Opt-in batched MTP projection:
+    //   input_batch[batch_size x (2 * width)] -> states_batch[batch_size x (steps * width)].
+    std::vector<float> project_mtp_batch(const float * input_batch, size_t batch_size, int steps) const {
+        require(steps > 0 && steps <= mtp_steps, "invalid MTP draft step count");
+        const size_t in_dim = static_cast<size_t>(2) * width;
+        const size_t r_dim = static_cast<size_t>(mtp_rank);
+        const size_t full_out = static_cast<size_t>(mtp_steps) * width;
+        const size_t req_out = static_cast<size_t>(steps) * width;
+        std::vector<float> latent(batch_size * r_dim);
+        std::vector<float> states(batch_size * req_out);
+        if (batch_size == 0) {
+            return states;
+        }
+        if (fast_matmul_enabled_) {
+            ks_mtp_down_.gemm(input_batch, in_dim, latent.data(), r_dim, batch_size, ks_ws_);
+            for (float & v : latent) v = silu(v);
+            if (req_out == full_out) {
+                ks_mtp_up_.gemm(latent.data(), r_dim, states.data(), full_out, batch_size, ks_ws_);
+            } else {
+                std::vector<float> full_buf(batch_size * full_out);
+                ks_mtp_up_.gemm(latent.data(), r_dim, full_buf.data(), full_out, batch_size, ks_ws_);
+                for (size_t b = 0; b < batch_size; ++b) {
+                    std::memcpy(states.data() + b * req_out, full_buf.data() + b * full_out, req_out * sizeof(float));
+                }
+            }
+            return states;
+        }
+        for (size_t b = 0; b < batch_size; ++b) {
+            const float * x = input_batch + b * in_dim;
+            float * h = latent.data() + b * r_dim;
+            for (size_t i = 0; i < r_dim; ++i) {
+                h[i] = silu(std::inner_product(x, x + in_dim, mtp_down.begin() + i * in_dim, 0.0f));
+            }
+            float * y = states.data() + b * req_out;
+            for (size_t i = 0; i < req_out; ++i) {
+                y[i] = std::inner_product(h, h + r_dim, mtp_up.begin() + i * r_dim, 0.0f);
+            }
+        }
+        return states;
+    }
+
     int chunk = 0;
     int prefix = 0;
     int prompt_tail = 0;
@@ -261,6 +370,11 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    bool fast_matmul_enabled_ = false;
+    photon::fast_matmul::KarstadtSchwartzMatrix ks_chunk_down_, ks_chunk_up_;
+    photon::fast_matmul::KarstadtSchwartzMatrix ks_converter_down_, ks_converter_up_;
+    photon::fast_matmul::KarstadtSchwartzMatrix ks_mtp_down_, ks_mtp_up_;
+    mutable photon::fast_matmul::KarstadtSchwartzWorkspace ks_ws_;
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
