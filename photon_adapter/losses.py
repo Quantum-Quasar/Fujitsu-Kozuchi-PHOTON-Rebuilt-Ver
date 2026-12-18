@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from photon_adapter.merging_and_ot import sinkhorn_feature_alignment_loss
+
 try:
     import torch
     from torch.nn import functional as F
@@ -63,6 +65,33 @@ def pool_teacher_to_slots(hidden: "torch.Tensor", soft_tokens: int) -> "torch.Te
     prefix = F.pad(work.cumsum(dim=0), (0, 0, 1, 0))
     means = (prefix[edges[1:]] - prefix[edges[:-1]]) / (edges[1:] - edges[:-1])[:, None]
     return means.to(hidden.dtype)
+
+
+def sinkhorn_ot_feature_loss(
+    student_slots,
+    teacher_states,
+    *,
+    eps: float = 0.05,
+    max_iters: int = 50,
+    tol: float = 1e-6,
+    metric: str = "cosine",
+    detach_plan: bool = True,
+):
+    """Opt-in log-domain Sinkhorn OT feature alignment loss (S coarse slots vs L teacher tokens).
+
+    Replaces rigid uniform chunk pooling with an entropic Optimal-Transport plan
+    ``P*`` solved in log-domain Sinkhorn-Knopp iterations. Works with both
+    PyTorch tensors (differentiable w.r.t. ``student_slots``) and NumPy arrays.
+    """
+    return sinkhorn_feature_alignment_loss(
+        student_slots,
+        teacher_states,
+        eps=eps,
+        max_iters=max_iters,
+        tol=tol,
+        metric=metric,
+        detach_plan=detach_plan,
+    )
 
 
 def icae_span_loss(model, soft, prompt_embeds, prompt_ids, span: int, step_index: int):
@@ -233,4 +262,7 @@ def weighted_total(weights: dict[str, float], parts: dict[str, "torch.Tensor"]) 
         + weights.get("kl", 0.0) * kl
         + weights.get("consistency", 0.0) * consistency
     )
+    ot_weight = weights.get("sinkhorn_ot", 0.0)
+    if ot_weight and "sinkhorn_ot" in parts:
+        total = total + ot_weight * parts["sinkhorn_ot"]
     return LossBundle(total, hidden, icae, recon, ntp, kl, consistency)

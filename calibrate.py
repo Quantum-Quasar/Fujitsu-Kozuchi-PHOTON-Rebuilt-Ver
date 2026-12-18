@@ -1,16 +1,38 @@
 """Fit only the PHOTON sidecar on labelled text with a frozen GGUF backbone."""
+import argparse
 import hashlib
+from pathlib import Path
 import numpy as np
-import torch
-from torch import nn
-from torch.nn import functional as F
-from transformers import AutoModelForCausalLM
-from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+
+try:
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+    from transformers import AutoModelForCausalLM
+    from calibration_data import TorchBackendUnavailable, examples, tokenize, write_sidecar
+except ImportError as _CALIBRATE_IMPORT_ERROR:  # pragma: no cover - allows torch-free --merge-sidecars
+    torch = None
+    nn = None
+    F = None
+    AutoModelForCausalLM = None
+    TorchBackendUnavailable = ValueError
+    examples = tokenize = write_sidecar = None
+else:
+    _CALIBRATE_IMPORT_ERROR = None
 
 
-class Hierarchy(nn.Module):
+def _require_torch_backend():
+    if _CALIBRATE_IMPORT_ERROR is not None:
+        raise ImportError(f"calibrate training requires torch/transformers/gguf ({_CALIBRATE_IMPORT_ERROR})") from _CALIBRATE_IMPORT_ERROR
+
+
+_NNModule = nn.Module if nn is not None else object
+
+
+class Hierarchy(_NNModule):
     def __init__(self,width,chunk,prefix,rank,scale,mtp_steps=0,mtp_rank=None,
                  salience_heads=1,nonlinear_mlp=False):
+        _require_torch_backend()
         super().__init__()
         if not (1<=salience_heads<=8 and width%salience_heads==0):
             raise ValueError("invalid salience_heads")
@@ -347,6 +369,7 @@ def export(module,path,source,config,audit):
 
 
 def train(args,source,source_sha,path):
+    _require_torch_backend()
     mtp_steps=getattr(args,"mtp_steps",0)
     mtp_rank=getattr(args,"mtp_rank",None) or args.rank
     salience_heads=getattr(args,"salience_heads",None) or 1
@@ -430,3 +453,142 @@ def train(args,source,source_sha,path):
         with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)
     return audit
+
+
+def merge_sidecars(
+    sidecars,
+    grams=None,
+    alpha=0.9,
+    ridge=1e-4,
+    *,
+    domain_weights=None,
+    calibration_inputs=None,
+    nonlinear_mlp=False,
+    strict_grams=False,
+):
+    """Opt-in closed-form RegMean / RegMean++ merging of K PHOTON sidecar dicts."""
+    from photon_adapter.merging_and_ot import regmean_merge_sidecars
+
+    return regmean_merge_sidecars(
+        sidecars,
+        grams=grams,
+        alpha=alpha,
+        ridge=ridge,
+        domain_weights=domain_weights,
+        calibration_inputs=calibration_inputs,
+        nonlinear_mlp=nonlinear_mlp,
+        strict_grams=strict_grams,
+    )
+
+
+def _load_sidecar_npz(path):
+    with np.load(path, allow_pickle=False) as archive:
+        return {k: np.array(archive[k], copy=True) for k in archive.files}
+
+
+def merge_sidecar_files(
+    sidecar_paths,
+    output_path,
+    *,
+    gram_paths=None,
+    alpha=0.9,
+    ridge=1e-4,
+    domain_weights=None,
+):
+    """Load K sidecar ``.npz`` files, merge via RegMean++, and write ``output_path``."""
+    paths = [Path(item) for item in sidecar_paths]
+    if len(paths) < 2:
+        raise ValueError("--merge-sidecars requires at least two sidecar paths")
+    sidecars = [_load_sidecar_npz(item) for item in paths]
+
+    grams = None
+    if gram_paths:
+        g_paths = [Path(item) for item in gram_paths]
+        if len(g_paths) != len(paths):
+            raise ValueError(
+                f"--merge-grams count ({len(g_paths)}) must match --merge-sidecars count ({len(paths)})"
+            )
+        per_domain_grams = [_load_sidecar_npz(item) for item in g_paths]
+        common_gram_keys = set(per_domain_grams[0].keys())
+        for g_dict in per_domain_grams[1:]:
+            common_gram_keys &= set(g_dict.keys())
+        grams = {key: [g_dict[key] for g_dict in per_domain_grams] for key in sorted(common_gram_keys)}
+
+    merged = merge_sidecars(
+        sidecars,
+        grams=grams,
+        alpha=alpha,
+        ridge=ridge,
+        domain_weights=domain_weights,
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out, **{k: np.asarray(v, dtype=np.float32) for k, v in merged.items()})
+    return merged
+
+
+def _build_merge_parser():
+    parser = argparse.ArgumentParser(
+        description="PHOTON sidecar calibration utilities (opt-in RegMean++ sidecar merging)."
+    )
+    parser.add_argument(
+        "--merge-sidecars",
+        nargs="+",
+        metavar="SIDECAR_NPZ",
+        help="Opt-in: merge two or more domain-specialized PHOTON sidecar .npz files via RegMean++.",
+    )
+    parser.add_argument(
+        "--merge-grams",
+        nargs="*",
+        metavar="GRAM_NPZ",
+        default=None,
+        help="Optional per-domain Gram matrix .npz files matching --merge-sidecars order.",
+    )
+    parser.add_argument(
+        "--merge-alpha",
+        type=float,
+        default=0.9,
+        help="RegMean off-diagonal retention factor alpha in [0, 1] (default: 0.9).",
+    )
+    parser.add_argument(
+        "--merge-ridge",
+        type=float,
+        default=1e-4,
+        help="RegMean Tikhonov ridge damping (default: 1e-4).",
+    )
+    parser.add_argument(
+        "--merge-weights",
+        type=float,
+        nargs="*",
+        default=None,
+        help="Optional per-domain scalar weights matching --merge-sidecars order.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output .npz path for --merge-sidecars.",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = _build_merge_parser()
+    args = parser.parse_args(argv)
+    if not args.merge_sidecars:
+        parser.error("specify --merge-sidecars to run the standalone sidecar merger")
+    if args.output is None:
+        parser.error("--output is required with --merge-sidecars")
+    merge_sidecar_files(
+        args.merge_sidecars,
+        args.output,
+        gram_paths=args.merge_grams,
+        alpha=args.merge_alpha,
+        ridge=args.merge_ridge,
+        domain_weights=args.merge_weights,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
