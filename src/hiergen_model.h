@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_dynamic_sparsity.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -152,13 +154,19 @@ public:
                 mean[j] /= sum;
             }
         }
-        auto hidden = multiply(chunk_down, pooled);
-        if (nonlinear_mlp) {
-            for (float & v : hidden) {
-                v = silu(v);
+        std::vector<float> delta;
+        if (dynamic_sparsity_enabled_ && !chunk_sparse_.empty()) {
+            delta.resize(static_cast<size_t>(width));
+            last_sparsity_stats_ = chunk_sparse_.forward(pooled.data(), delta.data(), static_cast<size_t>(width));
+        } else {
+            auto hidden = multiply(chunk_down, pooled);
+            if (nonlinear_mlp) {
+                for (float & v : hidden) {
+                    v = silu(v);
+                }
             }
+            delta = multiply(chunk_up, hidden);
         }
-        const auto delta = multiply(chunk_up, hidden);
         for (int i = 0; i < width; ++i) {
             mean[i] += delta[i];
         }
@@ -167,13 +175,20 @@ public:
 
     std::vector<std::vector<float>> condition(std::vector<float> parent) const {
         parent = normalize(std::move(parent), 1.0f);
-        auto hidden = multiply(converter_down, parent);
-        if (nonlinear_mlp) {
-            for (float & v : hidden) {
-                v = silu(v);
+        std::vector<float> expanded;
+        if (dynamic_sparsity_enabled_ && !converter_sparse_.empty()) {
+            expanded.resize(static_cast<size_t>(prefix) * width);
+            last_sparsity_stats_ = converter_sparse_.forward(
+                parent.data(), expanded.data(), static_cast<size_t>(prefix) * width);
+        } else {
+            auto hidden = multiply(converter_down, parent);
+            if (nonlinear_mlp) {
+                for (float & v : hidden) {
+                    v = silu(v);
+                }
             }
+            expanded = multiply(converter_up, hidden);
         }
-        const auto expanded = multiply(converter_up, hidden);
         std::vector<std::vector<float>> rows(prefix, std::vector<float>(width));
         for (int i = 0; i < prefix; ++i) {
             for (int j = 0; j < width; ++j) {
@@ -192,6 +207,58 @@ public:
         return mtp_steps > 0;
     }
 
+    // Opt-in TEAL + PowerInfer dynamic activation & channel sparsity acceleration.
+    // Disabled by default so existing LearnedHierarchy behavior is bit-for-bit unchanged.
+    void enable_dynamic_sparsity(const photon_sparsity::DynamicSparsityConfig & cfg = {},
+                                 const std::vector<float> & chunk_tau = {},
+                                 const std::vector<float> & converter_tau = {},
+                                 const std::vector<float> & mtp_tau = {},
+                                 const std::vector<float> & chunk_hotness = {},
+                                 const std::vector<float> & converter_hotness = {},
+                                 const std::vector<float> & mtp_hotness = {}) {
+        chunk_sparse_.build(chunk_down.data(), static_cast<size_t>(groups) * width,
+                            chunk_up.data(), static_cast<size_t>(width),
+                            static_cast<size_t>(rank), nonlinear_mlp,
+                            chunk_hotness, chunk_tau, cfg);
+        converter_sparse_.build(converter_down.data(), static_cast<size_t>(width),
+                                converter_up.data(), static_cast<size_t>(prefix) * width,
+                                static_cast<size_t>(rank), nonlinear_mlp,
+                                converter_hotness, converter_tau, cfg);
+        if (mtp_steps > 0 && !mtp_down.empty() && !mtp_up.empty()) {
+            mtp_sparse_.build(mtp_down.data(), static_cast<size_t>(2) * width,
+                              mtp_up.data(), static_cast<size_t>(mtp_steps) * width,
+                              static_cast<size_t>(mtp_rank), true,
+                              mtp_hotness, mtp_tau, cfg);
+        }
+        dynamic_sparsity_enabled_ = true;
+    }
+
+    void disable_dynamic_sparsity() {
+        dynamic_sparsity_enabled_ = false;
+    }
+
+    bool dynamic_sparsity_enabled() const {
+        return dynamic_sparsity_enabled_;
+    }
+
+    void set_dynamic_sparsity_thresholds(const std::vector<float> & chunk_tau,
+                                         const std::vector<float> & converter_tau,
+                                         const std::vector<float> & mtp_tau = {}) {
+        if (!chunk_sparse_.empty() && !chunk_tau.empty()) {
+            chunk_sparse_.set_thresholds(chunk_tau);
+        }
+        if (!converter_sparse_.empty() && !converter_tau.empty()) {
+            converter_sparse_.set_thresholds(converter_tau);
+        }
+        if (!mtp_sparse_.empty() && !mtp_tau.empty()) {
+            mtp_sparse_.set_thresholds(mtp_tau);
+        }
+    }
+
+    photon_sparsity::SparsityStats last_sparsity_stats() const {
+        return last_sparsity_stats_;
+    }
+
     std::vector<float> predict_mtp(const std::vector<float> & hidden,
                                    const std::vector<float> & token_emb,
                                    int steps) const {
@@ -206,15 +273,20 @@ public:
             input[i] = hidden[i] / hidden_rms;
             input[width + i] = token_emb[i] / emb_rms;
         }
-        auto latent = multiply(mtp_down, input);
-        for (float & value : latent) {
-            value = silu(value);
-        }
         std::vector<float> states(static_cast<size_t>(steps) * width);
-        for (int row = 0; row < steps * width; ++row) {
-            states[row] = hidden_rms * std::inner_product(
-                latent.begin(), latent.end(),
-                mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
+        if (dynamic_sparsity_enabled_ && !mtp_sparse_.empty()) {
+            last_sparsity_stats_ = mtp_sparse_.forward(
+                input.data(), states.data(), static_cast<size_t>(steps) * width, hidden_rms);
+        } else {
+            auto latent = multiply(mtp_down, input);
+            for (float & value : latent) {
+                value = silu(value);
+            }
+            for (int row = 0; row < steps * width; ++row) {
+                states[row] = hidden_rms * std::inner_product(
+                    latent.begin(), latent.end(),
+                    mtp_up.begin() + static_cast<size_t>(row) * mtp_rank, 0.0f);
+            }
         }
         return states;
     }
@@ -261,6 +333,11 @@ private:
     std::vector<float> chunk_weights, log_chunk_weights, chunk_down, chunk_up, salience;
     std::vector<float> converter_down, converter_up, converter_gate, converter_bias;
     std::vector<float> mtp_down, mtp_up;
+    bool dynamic_sparsity_enabled_ = false;
+    photon_sparsity::HotColdNeuronPartitioner chunk_sparse_;
+    photon_sparsity::HotColdNeuronPartitioner converter_sparse_;
+    photon_sparsity::HotColdNeuronPartitioner mtp_sparse_;
+    mutable photon_sparsity::SparsityStats last_sparsity_stats_{};
 };
 
 // Tool schemas belong to the control plane. When explicitly enabled, keep
