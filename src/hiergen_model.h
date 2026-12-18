@@ -1,5 +1,7 @@
 #pragma once
 
+#include "photon_rabitq_scann.h"
+
 // Learned PHOTON hierarchy. The encoder and local decoder share the original
 // weights, while their KV states and their attention spans are independent.
 class LearnedHierarchy {
@@ -607,7 +609,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                     bool header_first = false, int inkling_header_begin = -1,
                     bool allow_experimental_teacher_prefix = true, bool compact_kv = false,
-                    bool fast_prefill = false) {
+                    bool fast_prefill = false,
+                    photon_recall::RaBitQRecallIndex * coarse_recall_index = nullptr) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -715,9 +718,19 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
 
     std::vector<std::vector<float>> latents;
     constexpr int prefill_batch = 128;
+    const auto index_coarse_chunk = [&](const std::vector<float> & summary) {
+        if (coarse_recall_index != nullptr && !summary.empty()) {
+            if (coarse_recall_index->dim() == 0) {
+                coarse_recall_index->init(summary.size());
+            }
+            coarse_recall_index->add(summary.data());
+        }
+    };
     for (int offset = 0, i = 0; offset < archive; ++i) {
         const int count = (i == 0 && partial) ? partial : chunk;
-        latents.push_back(hierarchy.summarize(weights, prompt.data() + offset, count));
+        auto summary = hierarchy.summarize(weights, prompt.data() + offset, count);
+        index_coarse_chunk(summary);
+        latents.push_back(std::move(summary));
         offset += count;
         if (i + 1 == complete || latents.size() == prefill_batch) {
             coarse.prefill_latents(latents, i + 1 == complete);
@@ -777,7 +790,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                auto summary = hierarchy.summarize(weights, current.data(), consumed);
+                index_coarse_chunk(summary);
+                coarse.step(summary);
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 apply_parent(true);
@@ -823,7 +838,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
             const int threshold = chunk + (first_transition ? 0 : rolling_tail);
             if (static_cast<int>(current.size()) == threshold) {
                 const int consumed = first_transition ? chunk - transition_tail : chunk;
-                coarse.step(hierarchy.summarize(weights, current.data(), consumed));
+                auto summary = hierarchy.summarize(weights, current.data(), consumed);
+                index_coarse_chunk(summary);
+                coarse.step(summary);
                 current.erase(current.begin(), current.begin() + consumed);
                 archived = std::min(length, archived + consumed);
                 has_rolled_over = true;
@@ -987,6 +1004,10 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     if (teacher) {
         result["teacher_nll"] = teacher_nll;
         result["teacher_latent_rows_peak"] = teacher_latent_rows_peak;
+    }
+    if (coarse_recall_index != nullptr) {
+        result["coarse_recall_indexed_chunks"] = coarse_recall_index->size();
+        result["coarse_recall_compression_ratio"] = coarse_recall_index->compression_ratio();
     }
     return result;
 }
